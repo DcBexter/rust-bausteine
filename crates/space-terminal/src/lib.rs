@@ -16,6 +16,8 @@
 
 mod draw;
 
+pub use draw::bar;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use space::search::{self, Order, Query};
 use space::text::t;
@@ -464,7 +466,7 @@ impl View {
 }
 
 /// The name as it stands in a list, where folders end with the sign for it, and what is special about the entry.
-fn entry_name(tree: &Tree, id: u32) -> (String, String) {
+pub fn entry_name(tree: &Tree, id: u32) -> (String, String) {
     use space::tree::{CLOUD, DENIED, JUNCTION};
     let n = tree.node(id);
     let mut s = space::text::harmless(&tree.name(id));
@@ -513,7 +515,7 @@ pub fn keys() -> [(&'static str, &'static str); 15] {
 }
 
 /// Where an entry lies, seen from the root.
-fn folder_of(tree: &Tree, id: u32) -> String {
+pub fn folder_of(tree: &Tree, id: u32) -> String {
     let path = tree.path_of(id);
     let inside = path.strip_prefix(&tree.path).unwrap_or(&path).parent().unwrap_or(Path::new(""));
     space::text::harmless(&inside.display().to_string())

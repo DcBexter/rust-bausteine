@@ -17,8 +17,8 @@ fn part(n: u64, of: u64) -> f64 {
     n as f64 / of.max(1) as f64
 }
 
-/// The filled and the empty part of a bar.
-fn bar(part: f64, width: usize) -> (String, String) {
+/// The filled and the empty part of a bar that is `width` cells wide.
+pub fn bar(part: f64, width: usize) -> (String, String) {
     let eighths = (part.clamp(0.0, 1.0) * width as f64 * 8.0).round() as usize;
     let mut full = "█".repeat(eighths / 8);
     full += ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8];
