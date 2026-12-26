@@ -376,6 +376,11 @@ fn keys_give_way_in_a_narrow_window() {
     for key in ["u Duplikate", "Entf Papierkorb", "/ suchen"] {
         assert!(narrow.contains(key), "{narrow}");
     }
+    for show in [Show::Folders, Show::Files, Show::Dups] {
+        v.show(show);
+        let narrowest = picture_of(&mut v, 40, 10);
+        assert!(narrowest.contains("Entf Papierkorb  ? alle Tasten"), "{narrowest}");
+    }
 }
 
 /// `cargo test -p space-terminal pictures -- --ignored --nocapture` shows how it looks.

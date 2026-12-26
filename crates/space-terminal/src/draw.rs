@@ -209,8 +209,8 @@ impl View {
             }
             if self.show == Show::Dups {
                 let marks = [
-                    (t("Leer", "Space"), t("markieren", "mark"), 0),
-                    ("a", t("alle bis auf die neueste", "all but the newest"), 0),
+                    (t("Leer", "Space"), t("markieren", "mark"), 1),
+                    ("a", t("alle bis auf die neueste", "all but the newest"), 2),
                 ];
                 keys.splice(1..3, marks);
             }
