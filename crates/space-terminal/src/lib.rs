@@ -19,6 +19,7 @@ mod draw;
 pub use draw::bar;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use space::scan::Drive;
 use space::search::{self, Order, Query};
 use space::text::t;
 use space::tree::{GONE, NONE, Tree};
@@ -156,9 +157,7 @@ impl View {
         for news in self.session.news() {
             match news {
                 News::Drives if self.session.tree().is_none() => {
-                    let drives = &self.session.drives;
-                    let same = chosen.as_ref().and_then(|c| drives.iter().position(|d| d.path == *c));
-                    self.at = same.unwrap_or(self.at).min(drives.len().saturating_sub(1));
+                    self.at = still_at(&self.session.drives, chosen.as_deref(), self.at);
                 }
                 News::Drives => {}
                 News::Read => self.begin(),
@@ -519,6 +518,12 @@ pub fn folder_of(tree: &Tree, id: u32) -> String {
     let path = tree.path_of(id);
     let inside = path.strip_prefix(&tree.path).unwrap_or(&path).parent().unwrap_or(Path::new(""));
     space::text::harmless(&inside.display().to_string())
+}
+
+/// Where the drive that was `chosen` stands in a new list. When it is gone, the place stays.
+fn still_at(drives: &[Drive], chosen: Option<&Path>, at: usize) -> usize {
+    let same = drives.iter().position(|d| Some(&*d.path) == chosen);
+    same.unwrap_or(at).min(drives.len().saturating_sub(1))
 }
 
 #[cfg(test)]

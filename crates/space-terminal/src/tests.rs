@@ -499,3 +499,17 @@ fn help_can_be_left_to_the_program() {
     v.own_help = false;
     assert!(v.key(KeyCode::Char('?').into()) && v.message.is_some());
 }
+
+#[test]
+fn the_same_drive_stays_chosen() {
+    let one =
+        |p: &str| Drive { path: p.into(), label: String::new(), system: String::new(), total: 2, free: 1, local: true };
+    let list = |paths: &str| paths.split_whitespace().map(one).collect::<Vec<_>>();
+    let (mut drives, mut at) = (list("C D F"), 2);
+    for (new, now) in [("C D E F Z", 3), ("C F", 1), ("C", 0), ("", 0), ("C D", 0)] {
+        let chosen = drives.get(at).map(|d| d.path.clone());
+        drives = list(new);
+        at = still_at(&drives, chosen.as_deref(), at);
+        assert_eq!(at, now, "{new}");
+    }
+}

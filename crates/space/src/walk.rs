@@ -247,6 +247,52 @@ mod tests {
         assert!((100_000..150_000).contains(&t.node(t.root).alloc) && !t.node(ids[2]).is(LINK));
     }
 
+    #[test]
+    fn reading_again_keeps_the_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let (hidden, link) = (dir.join(".versteckt"), dir.join("zeiger"));
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::create_dir(dir.join("ziel")).unwrap();
+        std::fs::write(dir.join("ziel/x"), vec![1; 10_000]).unwrap();
+        #[cfg(windows)]
+        for (program, args) in [
+            ("attrib", vec!["+h".into(), hidden.clone()]),
+            ("cmd", vec!["/c".into(), "mklink".into(), "/J".into(), link.clone(), dir.join("ziel")]),
+        ] {
+            assert!(std::process::Command::new(program).args(args).output().unwrap().status.success());
+        }
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(dir.join("ziel"), &link).unwrap();
+        let mut t = folders(dir, &Default::default()).unwrap();
+        let whole = (t.node(t.root).size, t.node(t.root).files);
+        for (path, mark) in [(hidden, HIDDEN), (link, JUNCTION)] {
+            let id = t.find(std::slice::from_ref(&path))[0].unwrap();
+            assert!(t.replace(id, folders(&path, &Default::default()).unwrap()));
+            assert!(t.node(id).is(mark), "{path:?}");
+            assert_eq!((t.node(t.root).size, t.node(t.root).files), whole, "{path:?}");
+        }
+    }
+
+    /// Its files are listed, but nothing can be found out about them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_that_tells_only_names_has_the_mark() {
+        use std::os::unix::fs::PermissionsExt;
+        if sys::is_admin() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let half = dir.path().join("halb");
+        std::fs::create_dir(&half).unwrap();
+        std::fs::write(half.join("x"), "x").unwrap();
+        std::fs::set_permissions(&half, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let t = folders(dir.path(), &Default::default());
+        std::fs::set_permissions(&half, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let t = t.unwrap();
+        assert!(t.node(t.find(&[half])[0].unwrap()).is(DENIED) && !t.node(t.root).is(DENIED));
+    }
+
     /// Read again and again with all threads, each folder has the same size, although each file has a name in every one.
     #[test]
     fn folders_have_the_same_size_each_time() {
