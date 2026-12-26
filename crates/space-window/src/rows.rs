@@ -11,8 +11,11 @@ use space::{Action, Session, Way};
 
 use crate::parts::item;
 
-/// Folders are yellow everywhere.
-const FOLDER_COLOR: Color32 = Color32::from_rgb(232, 176, 60); // look: one of the colours in the list, like those of the types
+/// Folders are yellow everywhere, on a light ground a darker one.
+fn folder_color(ui: &Ui) -> Color32 {
+    // look: one of the colours in the list, like those of the types
+    if ui.visuals().dark_mode { Color32::from_rgb(232, 176, 60) } else { Color32::from_rgb(168, 110, 0) }
+}
 
 /// What a row needs to know beside its entry.
 pub(crate) struct Rows<'a> {
@@ -67,7 +70,13 @@ impl Rows<'_> {
     fn sign_of(&self, id: u32) -> Option<(&'static str, &'static str)> {
         let n = self.tree.node(id);
         if n.is(DENIED) {
-            Some((icon::LOCK_SIMPLE, t("Der Zugriff ist gesperrt", "Access is denied")))
+            Some((
+                icon::LOCK_SIMPLE,
+                t(
+                    "Nicht lesbar: Was darin liegt, fehlt ganz oder teilweise in der Summe",
+                    "Not readable: all or some of what is in there is missing from the sum",
+                ),
+            ))
         } else if n.is(CLOUD) {
             Some((
                 icon::CLOUD,
@@ -95,7 +104,7 @@ impl Rows<'_> {
         if n.is_dir() {
             let whole = n.parent == NONE && space::scan::is_drive(&tree.path);
             let sign = if whole { icon::HARD_DRIVE } else { icon::FOLDER };
-            clip.text(at + vec2(8.0, 0.0), Align2::CENTER_CENTER, sign, icons(14.0), FOLDER_COLOR);
+            clip.text(at + vec2(8.0, 0.0), Align2::CENTER_CENTER, sign, icons(14.0), folder_color(ui));
         } else if cell.contains(at) {
             swatch(ui, at + vec2(8.0, 0.0), self.colors.get(n.ext as usize).map_or(p.weak, |&c| color(c)));
         }
@@ -143,9 +152,12 @@ impl Rows<'_> {
         }
         let ink = if n.is(HIDDEN) { weak } else { p.text };
         let end = text(ui, room, at.x + 20.0, &tree.name(id), ink);
-        if let Some((sign, _)) = sign {
-            let c = if n.is(DENIED) { p.warn } else { weak };
-            clip.text(pos2(end + 12.0, at.y), Align2::CENTER_CENTER, sign, icons(11.0), c);
+        if let Some((sign, what)) = sign {
+            let (c, at) = (if n.is(DENIED) { p.warn } else { weak }, pos2(end + 12.0, at.y));
+            clip.text(at, Align2::CENTER_CENTER, sign, icons(11.0), c);
+            if ui.rect_contains_pointer(Rect::from_center_size(at, vec2(20.0, cell.height()))) {
+                r.clone().on_hover_text_at_pointer(what);
+            }
         }
     }
 
@@ -225,7 +237,7 @@ impl Rows<'_> {
 
     /// What can be done with the chosen entries; `id` is the one that was clicked.
     pub fn entry(&mut self, ui: &mut Ui, id: u32, in_list: bool) {
-        let (dir, busy) = (self.tree.node(id).is_dir(), self.session.is_busy());
+        let (dir, busy) = (self.tree.can_go_in(id), self.session.is_busy());
         let properties = self.session.offers.properties;
         let mut line = |ui: &mut Ui, on: bool, name: &str, key: &str, act: Do| {
             if item(ui, on, name, key) {
@@ -254,6 +266,8 @@ impl Rows<'_> {
         } else if dir {
             ui.separator();
             line(ui, true, t("Auf der Karte vergrößern", "Zoom in on the map"), "", Do::Zoom(id));
+            let find = t("Duplikate in diesem Ordner suchen", "Find duplicates in this folder");
+            line(ui, true, find, "", Do::FindDups(id));
             let again = t("Diesen Ordner neu einlesen", "Read this folder again");
             line(ui, !busy, again, "", Do::ReadAgain(id));
         }

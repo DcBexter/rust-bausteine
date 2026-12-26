@@ -8,14 +8,15 @@ use crate::rows::{Rows, reveal_name};
 use crate::{Do, MOST_ROWS, Tab, View, color};
 use egui::accesskit::Role;
 use egui::{
-    Align, Align2, CentralPanel, Color32, FontId, Frame, Layout, Margin, Modifiers, Panel, Pos2, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    Align, Align2, CentralPanel, Color32, FontId, Frame, Layout, Margin, Panel, Pos2, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
-use egui_look::{bold, context_menu, icon, icon_button, pal, sizes, step};
+use egui_look::{bold, context_menu, icon, icon_button, menu_button, pal, sizes, step};
+use space::dups::{self, Which};
 use space::map::FREE;
 use space::scan::Drive;
 use space::search::By;
-use space::text::{bytes, count, decimal, files, percent, t};
+use space::text::{bytes, count, decimal, files, german, percent, t};
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, Way};
 use std::sync::Arc;
@@ -53,7 +54,7 @@ impl View {
             p.frame(frame(ui, step::S, step::XS)).show(ui, |ui| self.types(ui, &tree));
         }
         CentralPanel::default().frame(frame(ui, step::S, step::XS)).show(ui, |ui| {
-            self.tabs(ui);
+            self.tabs(ui, &tree);
             match self.tab {
                 Tab::Folders => self.folder_list(ui, &tree),
                 Tab::Files => self.file_list(ui, &tree),
@@ -81,9 +82,19 @@ impl View {
                     let left = (ui.available_height() - sizes(ui.ctx()).height - step::XL).max(120.0);
                     ScrollArea::vertical().max_height(left).show(ui, |ui| self.drive_cards(ui));
                     ui.add_space(step::S);
-                    if egui_look::button(ui, t("Ordner wählen …", "Choose a folder …")).clicked() {
-                        self.todo.push(Do::Ask(Action::PickFolder));
-                    }
+                    ui.horizontal(|ui| {
+                        if egui_look::button(ui, t("Ordner wählen …", "Choose a folder …")).clicked() {
+                            self.todo.push(Do::Ask(Action::PickFolder));
+                        }
+                        let first = self.session.offers.elevate_first && self.session.could_elevate();
+                        if first && self.session.drives.iter().any(Drive::wants_admin) {
+                            let text = t(
+                                "Für ein Laufwerk fragt Windows gleich nach Administratorrechten. Damit werden auch gesperrte Ordner gelesen.",
+                                "For a drive, Windows will ask for administrator rights. With them, locked folders are read too.",
+                            );
+                            ui.add(egui::Label::new(weak(ui, text).small()).wrap());
+                        }
+                    });
                 });
             });
         });
@@ -138,7 +149,7 @@ impl View {
         let p = pal(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = step::XS;
-            let idle = self.session.deleting().is_none();
+            let idle = self.session.deleting().is_none() && !self.session.is_restoring();
             let home = t("Anderes Laufwerk oder anderen Ordner wählen", "Choose another drive or folder");
             if ui.add_enabled_ui(idle, |ui| icon_button(ui, icon::HOUSE, home)).inner.clicked() {
                 self.todo.push(Do::Home);
@@ -151,6 +162,16 @@ impl View {
                 let again = t("Neu einlesen (F5)", "Read again (F5)");
                 if ui.add_enabled_ui(idle, |ui| icon_button(ui, icon::ARROW_CLOCKWISE, again)).inner.clicked() {
                     self.todo.push(Do::ReadAgain(tree.root));
+                }
+            }
+            if self.session.restore.is_some() {
+                let back = t(
+                    "Rückgängig: aus dem Papierkorb zurückholen (Strg+Z)",
+                    "Undo: bring back from the recycle bin (Ctrl+Z)",
+                );
+                let can = self.session.can_undo();
+                if ui.add_enabled_ui(can, |ui| icon_button(ui, icon::ARROW_U_UP_LEFT, back)).inner.clicked() {
+                    self.todo.push(Do::Undo);
                 }
             }
             ui.spacing_mut().item_spacing.x = step::S;
@@ -188,8 +209,11 @@ impl View {
         let root = tree.node(tree.root);
         let Some(d) = drive else {
             let figures = format!("{} · {}", bytes(root.alloc), files(root.files as u64));
-            cut(ui, room - width(ui, &figures), |ui| ui.label(name)).on_hover_text(tree.path.display().to_string());
+            let unread = self.unread().map_or(0.0, |text| width(ui, text) + ui.spacing().item_spacing.x);
+            let room = room - width(ui, &figures) - unread;
+            cut(ui, room, |ui| ui.label(name)).on_hover_text(tree.path.display().to_string());
             ui.label(figures);
+            self.unread_label(ui, tree);
             return;
         };
         cut(ui, room * 0.4, |ui| ui.label(name));
@@ -209,23 +233,36 @@ impl View {
         );
         let room = ui.available_width();
         cut(ui, room, |ui| ui.label(text));
-        let lost = self.session.hidden();
+        self.unread_label(ui, tree);
+    }
+
+    /// What reading could not see.
+    fn unread(&self) -> Option<String> {
+        let not = t("nicht lesbar", "not readable");
+        let (lost, denied) = (self.session.hidden(), self.session.denied());
         if lost > 0 {
-            // what reading without rights cannot see
-            let text = RichText::new(format!("{} {}", bytes(lost), t("nicht lesbar", "not readable"))).color(p.warn);
-            let room = ui.available_width();
-            if !self.session.offers.elevate {
-                let why = t(
-                    "Gesperrte Ordner sieht nur, wer Administratorrechte hat",
-                    "Only administrators see locked folders",
-                );
-                cut(ui, room, |ui| ui.label(text)).on_hover_text(why);
-            } else if cut(ui, room, |ui| ui.link(text))
-                .on_hover_text(t("Als Administrator neu einlesen", "Read again as administrator"))
-                .clicked()
-            {
-                self.todo.push(Do::Ask(Action::Elevate(tree.path.clone())));
-            }
+            return Some(format!("{} {not}", bytes(lost)));
+        }
+        let folders = if denied == 1 { t("Ordner", "folder") } else { t("Ordner", "folders") };
+        (denied > 0).then(|| format!("{} {folders} {not}", count(denied as u64)))
+    }
+
+    /// Where administrator rights may help, a click asks for them.
+    fn unread_label(&mut self, ui: &mut Ui, tree: &Tree) {
+        let Some(text) = self.unread() else { return };
+        let text = RichText::new(text).color(pal(ui).warn);
+        let missing = t(
+            "Was darin liegt, fehlt in der Summe. In der Liste tragen solche Ordner ein Schloss.",
+            "What is in there is missing from the sum. Such folders have a lock in the list.",
+        );
+        let room = ui.available_width();
+        if !self.session.could_elevate() {
+            cut(ui, room, |ui| ui.label(text)).on_hover_text(missing);
+            return;
+        }
+        let again = t("Als Administrator neu einlesen", "Read again as administrator");
+        if cut(ui, room, |ui| ui.link(text)).on_hover_text(format!("{again}\n{missing}")).clicked() {
+            self.todo.push(Do::Ask(Action::Elevate(tree.path.clone())));
         }
     }
 
@@ -257,6 +294,11 @@ impl View {
                 if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
                     self.todo.push(Do::Ask(Action::StopDelete));
                 }
+                return;
+            }
+            if self.session.is_restoring() {
+                ui.spinner();
+                ui.label(t("Wird aus dem Papierkorb zurückgeholt …", "Being brought back from the recycle bin …"));
                 return;
             }
             if let Some((job, _)) = self.session.reading() {
@@ -329,7 +371,7 @@ impl View {
 
     // ---- lists
 
-    fn tabs(&mut self, ui: &mut Ui) {
+    fn tabs(&mut self, ui: &mut Ui, tree: &Tree) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             for (tab, name) in [
@@ -341,8 +383,41 @@ impl View {
                     self.tab = tab;
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.search(ui));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.search(ui);
+                ui.spacing_mut().item_spacing.x = step::S;
+                // only its beginning would say nothing
+                if ui.available_width() > 180.0 {
+                    let hint = self.tab_hint(tree);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(weak(ui, hint)).truncate());
+                    });
+                }
+            });
         });
+    }
+
+    /// Where duplicates are looked for, and how to change that.
+    fn tab_hint(&self, tree: &Tree) -> String {
+        let within = self.dups_in != tree.root;
+        let hint = match self.tab {
+            Tab::Folders if within => {
+                let only = t("„Duplikate“ sucht jetzt nur in", "“Duplicates” now looks only in");
+                return format!("{only} {}", quoted(tree, self.dups_in));
+            }
+            Tab::Folders => t(
+                "Ordner anklicken, um nur darin nach Duplikaten zu suchen",
+                "Click a folder to look for duplicates only in there",
+            ),
+            Tab::Files => t("Zeigt Dateien aus allen Ordnern", "Shows files from all folders"),
+            Tab::Dups if within => {
+                t("Anderer Ordner? Unter „Ordner“ anklicken", "Another folder? Click it under “Folders”")
+            }
+            Tab::Dups => {
+                t("Nur ein Ordner? Erst unter „Ordner“ anklicken", "Just one folder? Click it under “Folders” first")
+            }
+        };
+        hint.into()
     }
 
     fn search(&mut self, ui: &mut Ui) {
@@ -452,26 +527,19 @@ impl View {
         }
     }
 
-    fn dup_bar(&mut self, ui: &mut Ui) {
+    fn dup_bar(&mut self, ui: &mut Ui, tree: &Tree) {
         if let Some(p) = self.session.comparing() {
             let (read, total) = (p.read.load(Relaxed), p.total.load(Relaxed));
             let part = read as f32 / total.max(1) as f32;
             ui.add(egui::ProgressBar::new(part).desired_width(220.0).desired_height(10.0).fill(pal(ui).accent));
-            ui.label(format!("{} {} {}", bytes(read), t("von", "of"), bytes(total)));
+            let place = place(tree, self.session.searched());
+            ui.label(format!("{place}: {} {} {}", bytes(read), t("von", "of"), bytes(total)));
             if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
                 self.todo.push(Do::StopDups);
             }
             return;
         }
-        // one main button per window: while something is chosen, that is the one for the recycle bin
-        let find = if self.session.groups().is_none() && self.sel.ids.is_empty() {
-            egui_look::main_button
-        } else {
-            egui_look::button
-        };
-        if find(ui, t("Duplikate suchen", "Find duplicates")).clicked() {
-            self.todo.push(Do::FindDups);
-        }
+        self.find_buttons(ui, tree);
         let name = |b: u64| format!("{} {}", t("ab", "from"), if b <= 1 { "1 B".into() } else { bytes(b) });
         let before = self.settings.dup_least;
         let combo = egui::ComboBox::from_id_salt("least").selected_text(name(before)).show_ui(ui, |ui| {
@@ -484,31 +552,75 @@ impl View {
         if before != self.settings.dup_least {
             self.actions.push(Action::Save);
         }
-        let Some(spare) = self.session.groups().filter(|g| !g.is_empty()) else { return };
-        let spare = spare.iter().map(|g| g.spare()).fold(0, u64::saturating_add);
-        let tip = t("Danach unten in den Papierkorb verschieben", "Then move them to the recycle bin below");
-        let mark = egui_look::button(ui, t("Alle bis auf die neueste markieren", "Mark all but the newest"));
-        if mark.on_hover_text(tip).clicked() {
-            self.todo.push(Do::MarkSpare);
+        let Some(groups) = self.session.groups().filter(|g| !g.is_empty()) else { return };
+        let (todo, folders) = (&mut self.todo, &mut self.spare);
+        let name = t("Markieren", "Mark");
+        let menu = menu_button(ui, format!("{name} {}", icon::CARET_DOWN), |ui| {
+            mark_menu(ui, todo, tree, folders.get_or_insert_with(|| dups::spare_folders(tree, groups)));
+        });
+        if menu.inner.is_none() {
+            self.spare = None;
         }
-        let text = format!("{} {}", bytes(spare), t("lassen sich sparen", "can be saved"));
-        ui.add(egui::Label::new(weak(ui, text)).truncate());
+        menu.response.ctx.accesskit_node_builder(menu.response.id, |node| node.set_label(name));
+        let (many, size) = dups::spare(groups);
+        let place = place(tree, self.session.searched());
+        let text = format!("{place}: {}, {} {}", files(many), bytes(size), t("zu viel", "to spare"));
+        // beside the buttons or cut, but not in a line of its own, and not when only its beginning would be left
+        let room = ui.available_size_before_wrap().x;
+        if room > 60.0 {
+            cut(ui, room, |ui| ui.label(weak(ui, &text))).on_hover_text(text);
+        }
+    }
+
+    /// They say where is searched: in the folder that was chosen last among the folders, or everywhere.
+    fn find_buttons(&mut self, ui: &mut Ui, tree: &Tree) {
+        // one main button per window: while something is chosen, that is the one for the recycle bin
+        let first = if self.sel.ids.is_empty() { egui_look::main_button } else { egui_look::button };
+        let within = self.dups_in != tree.root;
+        // with one more there would be a third row in a small window, and none of the list
+        let narrow = within && ui.available_width() < 480.0;
+        let all = if narrow { t("Alles", "All") } else { t("Alles durchsuchen", "Search everything") };
+        let whole = format!("{} {}", t("Vergleicht alle Dateien in", "Compares all files in"), tree.path.display());
+        if within {
+            let name = quoted(tree, self.dups_in);
+            let text = if german() { format!("Nur {name} durchsuchen") } else { format!("Search only {name}") };
+            let tip = t(
+                "Vergleicht nur Dateien in diesem Ordner und seinen Unterordnern.",
+                "Compares only files in this folder and the folders in it.",
+            );
+            let tip = format!("{}\n{tip}", tree.path_of(self.dups_in).display());
+            if first(ui, &text).on_hover_text(tip).clicked() {
+                self.todo.push(Do::FindDups(self.dups_in));
+            }
+        }
+        let everywhere = if within { egui_look::button } else { first };
+        if everywhere(ui, all).on_hover_text(whole).clicked() {
+            self.todo.push(Do::FindDups(tree.root));
+        }
     }
 
     fn dup_list(&mut self, ui: &mut Ui, tree: &Arc<Tree>) {
         ui.add_space(step::XS);
-        ui.horizontal(|ui| self.dup_bar(ui));
+        ui.horizontal_wrapped(|ui| self.dup_bar(ui, tree));
         ui.add_space(step::XS);
         let Some(groups) = self.session.groups() else {
-            let what = t(
-                "Findet Dateien mit gleichem Inhalt, auch wenn sie verschieden heißen.",
-                "Finds files with the same content, even under different names.",
-            );
-            ui.label(weak(ui, what));
+            for text in [
+                t(
+                    "Findet Dateien mit gleichem Inhalt, auch wenn sie verschieden heißen.",
+                    "Finds files with the same content, even under different names.",
+                ),
+                t(
+                    "Durchsucht wird, was auf dem Knopf steht: alles oder nur der Ordner, der unter „Ordner“ angeklickt ist.",
+                    "The button says what is searched: everything, or only the folder that is clicked under “Folders”.",
+                ),
+            ] {
+                ui.label(weak(ui, text));
+            }
             return;
         };
         if groups.is_empty() {
-            ui.label(t("Keine Duplikate gefunden.", "No duplicates found."));
+            let none = t("keine Duplikate gefunden.", "no duplicates found.");
+            ui.label(format!("{}: {none}", place(tree, self.session.searched())));
             return;
         }
         let (scroll, lines) = (std::mem::take(&mut self.scroll), &self.lines);
@@ -517,7 +629,7 @@ impl View {
             name: t("Duplikate", "Duplicates"),
             cols: &cols,
             widths: self.widths.entry("files").or_default(),
-            order: None,
+            order: Some(self.session.dup_order()),
             rows: lines.len(),
             at: lines.iter().position(|&l| l == Ok(self.sel.cur)),
             scroll,
@@ -539,6 +651,10 @@ impl View {
             }
         });
         self.list = Some(shown.list);
+        if let Some(order) = shown.order {
+            self.session.sort_dups(order);
+            self.scroll = true;
+        }
     }
 
     fn types(&mut self, ui: &mut Ui, tree: &Arc<Tree>) {
@@ -713,7 +829,7 @@ impl View {
             } else if r.clicked() {
                 self.todo.push(if m.command { Do::Pick(id, m) } else { Do::Show(id) });
             } else if r.secondary_clicked() && !self.sel.ids.contains(&id) {
-                self.todo.push(Do::Pick(id, Modifiers::NONE));
+                self.todo.push(Do::Show(id));
             }
         }
         // also while the mouse is over the menu itself and so over no tile, otherwise it would close at once
@@ -800,6 +916,45 @@ impl View {
             self.todo.push(Do::Answer(yes));
         }
     }
+}
+
+/// A folder within a text, short enough for a button.
+fn quoted(tree: &Tree, id: u32) -> String {
+    let name = tree.name(id);
+    let short =
+        if name.chars().count() > 20 { name.chars().take(19).chain(['…']).collect() } else { name.into_owned() };
+    format!("{}{short}{}", t("„", "“"), t("“", "”"))
+}
+
+/// Where duplicates are looked for.
+fn place(tree: &Tree, id: u32) -> String {
+    if id == tree.root { t("Überall", "Everywhere").into() } else { format!("In {}", quoted(tree, id)) }
+}
+
+/// Which duplicates to choose, to move them to the recycle bin then.
+fn mark_menu(ui: &mut Ui, todo: &mut Vec<Do>, tree: &Tree, folders: &[dups::Spare]) {
+    let mut line = |ui: &mut Ui, name: &str, sum: &str, which: Which| {
+        if item(ui, true, name, sum) {
+            todo.push(Do::Mark(which));
+        }
+    };
+    line(ui, t("Alle bis auf die neueste", "All but the newest"), "", Which::ButNewest);
+    line(ui, t("Alle bis auf die älteste", "All but the oldest"), "", Which::ButOldest);
+    if folders.is_empty() {
+        return;
+    }
+    ui.separator();
+    let head =
+        t("In einem Ordner, wenn es anderswo eine Kopie gibt:", "In one folder, where there is a copy elsewhere:");
+    ui.label(weak(ui, head));
+    ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        for s in folders.iter().take(50) {
+            let path = tree.path_of(s.folder);
+            let below = path.strip_prefix(&tree.path).unwrap_or(&path).display().to_string();
+            let name = end_of(&below, |end| end.chars().count() <= 45);
+            line(ui, &name, &format!("{} · {}", files(s.files), bytes(s.size)), Which::In(s.folder));
+        }
+    });
 }
 
 /// What the two sizes mean. They are far apart for compressed files and for those that are only in a cloud.

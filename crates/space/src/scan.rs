@@ -2,7 +2,9 @@
 //! file table (`mft`), and that only when the program has administrator rights already. It never asks for them.
 
 use crate::sys;
-pub use crate::sys::{is_admin, is_drive, space, tidy};
+#[cfg(target_os = "linux")]
+pub use crate::sys::{Mount, mounts};
+pub use crate::sys::{is_admin, is_drive, long_path, plain, space, tidy};
 use crate::tree::Tree;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -75,13 +77,16 @@ pub struct Job {
     pub rx: mpsc::Receiver<Read>,
 }
 
-/// `whole`: the file table may be used. For a folder of a tree that is read again the folders are always enough.
+/// `whole`: the file table may be used, and links on the way to `path` are followed first. For a folder of a tree that is read
+/// again the folders are always enough, and it keeps its path.
 /// `wake` is called when it is over.
 pub fn start(path: PathBuf, whole: bool, wake: impl Fn() + Send + 'static) -> Job {
     let (p, since) = (Arc::new(Progress::default()), Instant::now());
     let (tx, rx) = mpsc::channel();
     let job = Job { path: path.clone(), p: p.clone(), since, rx };
     std::thread::spawn(move || {
+        // here and not before: a network drive that is gone answers only after a long time
+        let path = path.to_str().filter(|_| whole).map(tidy).unwrap_or(path);
         let r = scan(&path, whole && is_admin(), &p);
         let _ = tx.send((r, since.elapsed()));
         wake();

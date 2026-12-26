@@ -2,11 +2,12 @@
 //! without reading everything again. `space-window` and `space-terminal` show the same session in their own way.
 
 use crate::scan::{self, Drive, Found};
+use crate::search::Order;
 use crate::text::{bytes, count, t};
-use crate::tree::{CLOUD, GONE, JUNCTION, Tree};
+use crate::tree::{CLOUD, GONE, JUNCTION, Taken, Tree};
 use crate::{dups, sys};
 use files::Way;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -83,6 +84,10 @@ pub enum Left {
 /// right before the question; nothing is deleted that this refuses.
 pub type Stays = Arc<dyn Fn(&Tree, &[u32]) -> Vec<Option<String>> + Send + Sync>;
 
+/// Brings back what went to the recycle bin from these places, and says for each why that did not work, if so. Called on a
+/// thread of its own.
+pub type Restore = Arc<dyn Fn(&[PathBuf]) -> Vec<Result<(), String>> + Send + Sync>;
+
 /// What is to be deleted once the person says yes.
 #[derive(Clone, Debug)]
 pub struct Question {
@@ -124,10 +129,10 @@ impl Question {
     }
 }
 
-/// What deleting came to.
+/// What deleting or bringing back came to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
-    /// One sentence about what went; empty when nothing did.
+    /// One sentence about what went or came back; empty when nothing did.
     pub done: String,
     /// What stayed and why, each with its path.
     pub problems: Vec<(String, PathBuf)>,
@@ -147,6 +152,9 @@ pub enum News {
     /// [`Session::question`] waits for an answer. An empty list of `ids` only wants to be read.
     Asked,
     Deleted(Report),
+    /// These entries came back from the recycle bin; what did not is in the report. After reading everything again nobody
+    /// knows which entries they are now, and the list is empty.
+    Restored(Vec<u32>, Report),
     /// This is what [`Session::go_to`] was to find.
     Found(u32),
 }
@@ -161,9 +169,21 @@ struct Deleting {
     at: usize,
 }
 
+/// What went to the recycle bin at one time.
+struct Binned {
+    entries: Vec<(u32, PathBuf)>,
+    /// What it takes to put them back into the tree. `None` when everything was read again since, so that the numbers mean
+    /// nothing any more.
+    taken: Option<(Taken, dups::Were)>,
+}
+
+/// For each entry why it did not come back, if so.
+type Restored = Vec<Result<(), String>>;
+
 /// Something to be done with the tree as soon as nobody else looks at it.
 enum Change {
     Deleted(Vec<Outcome>),
+    Restored(Binned, Restored),
     Replace(u32, Tree),
     Remove(u32),
 }
@@ -171,6 +191,8 @@ enum Change {
 pub struct Session {
     pub drives: Vec<Drive>,
     pub offers: Offers,
+    /// How the program brings back what it moved to the recycle bin. Without this the views offer no undoing.
+    pub restore: Option<Restore>,
     drives_rx: Option<mpsc::Receiver<Vec<Drive>>>,
     tree: Option<Arc<Tree>>,
     by_table: bool,
@@ -182,11 +204,20 @@ pub struct Session {
     again: Vec<u32>,
     /// They are read again because something in them could not be deleted, which was said already.
     quiet: bool,
-    dups: Option<dups::Job>,
-    groups: Option<Vec<dups::Group>>,
+    /// The search that is going on, and the folder it looks in.
+    dups: Option<(dups::Job, u32)>,
+    known: dups::Known,
+    /// The folder the groups that are shown were found in.
+    searched: u32,
+    /// How many folders could not be read.
+    denied: usize,
     question: Option<Question>,
     asking: Option<Asking>,
     deleting: Option<Deleting>,
+    /// The last one at the end.
+    binned: Vec<Binned>,
+    /// What is being brought back.
+    back: Option<(mpsc::Receiver<Restored>, Binned)>,
     changes: Vec<Change>,
     /// Since when there are any.
     since: Option<Instant>,
@@ -212,6 +243,7 @@ impl Session {
         Session {
             drives: Vec::new(),
             offers: Offers::default(),
+            restore: None,
             drives_rx: None,
             tree: None,
             by_table: false,
@@ -222,10 +254,14 @@ impl Session {
             again: Vec::new(),
             quiet: false,
             dups: None,
-            groups: None,
+            known: dups::Known::default(),
+            searched: 0,
+            denied: 0,
             question: None,
             asking: None,
             deleting: None,
+            binned: Vec::new(),
+            back: None,
             changes: Vec::new(),
             since: None,
             marks: Vec::new(),
@@ -274,23 +310,50 @@ impl Session {
         if self.by_table || self.admin || self.invented.is_some() || lost < drive.total / 100 { 0 } else { lost }
     }
 
+    /// How many folders the system did not let us look into. What is in them is missing from every sum.
+    pub fn denied(&self) -> usize {
+        self.denied
+    }
+
+    /// Whether administrator rights could show more or allow more: the program can ask for them and has none.
+    pub fn could_elevate(&self) -> bool {
+        self.offers.elevate && !self.admin
+    }
+
     /// The reading that is going on, and whether all is read or only a part of the tree again.
     pub fn reading(&self) -> Option<(&scan::Job, bool)> {
         self.job.as_ref().map(|(job, into)| (job, into.is_none()))
     }
 
+    /// The duplicates the last search found, without what went since.
     pub fn groups(&self) -> Option<&[dups::Group]> {
-        self.groups.as_deref()
+        self.known.shown.as_deref()
+    }
+
+    /// All files alike that were ever found in this tree, also those a later search did not look at. In some groups only one
+    /// file is left. For a program that checks before deleting that a copy is still there.
+    pub fn known(&self) -> impl Iterator<Item = &dups::Group> {
+        self.known.all()
     }
 
     /// The search for duplicates that is going on.
     pub fn comparing(&self) -> Option<&dups::Progress> {
-        self.dups.as_ref().map(|d| &*d.p)
+        self.dups.as_ref().map(|d| &*d.0.p)
+    }
+
+    /// The folder in which duplicates are looked for right now, or else the one `groups` were found in.
+    pub fn searched(&self) -> u32 {
+        self.dups.as_ref().map_or(self.searched, |d| d.1)
     }
 
     /// While something is being deleted: the way, how many are done and how many there are.
     pub fn deleting(&self) -> Option<(Way, usize, usize)> {
         self.deleting.as_ref().map(|d| (d.way, d.at, d.ids.len()))
+    }
+
+    /// The entries that are being deleted, by the paths in [`Action::Delete`].
+    pub fn going(&self) -> impl Iterator<Item = (&Path, u32)> {
+        self.deleting.iter().flat_map(|d| d.ids.iter().map(|(path, &id)| (&**path, id)))
     }
 
     /// The program is so far with [`Action::Delete`].
@@ -302,7 +365,17 @@ impl Session {
 
     /// Reading or deleting is going on: nothing else can be begun with the tree.
     pub fn is_busy(&self) -> bool {
-        self.job.is_some() || self.deleting.is_some() || !self.changes.is_empty()
+        self.job.is_some() || self.changes_files() || !self.changes.is_empty()
+    }
+
+    /// Something is being deleted or brought back. It belongs to this tree, which stays until then.
+    fn changes_files(&self) -> bool {
+        self.deleting.is_some() || self.is_restoring()
+    }
+
+    /// Something is being brought back from the recycle bin.
+    pub fn is_restoring(&self) -> bool {
+        self.back.is_some() || self.changes.iter().any(|c| matches!(c, Change::Restored(..)))
     }
 
     /// Something is going on whose progress is shown.
@@ -326,7 +399,7 @@ impl Session {
 
     /// Reads a drive or folder. What was there before stays until this is done. Not while something is being deleted.
     pub fn read(&mut self, path: &Path) {
-        if self.deleting.is_some() {
+        if self.changes_files() {
             return;
         }
         self.stop();
@@ -335,7 +408,7 @@ impl Session {
             return self.found(found, took);
         }
         // what was read first may be a link by now, and what must stay is only recognized without links
-        let path = path.to_str().map_or_else(|| path.into(), scan::tidy);
+        let path = path.to_str().map_or_else(|| path.into(), scan::plain);
         self.job = Some((scan::start(path, true, self.waker()), None));
     }
 
@@ -343,10 +416,10 @@ impl Session {
     /// Also for a program that has changed something there by itself: a folder that is gone leaves the tree.
     pub fn read_again(&mut self, id: u32) {
         let all = matches!(self.job, Some((_, None)));
-        let Some(tree) = self.tree.clone().filter(|_| !all && self.deleting.is_none()) else { return };
+        let Some(tree) = self.tree.clone().filter(|_| !all && !self.changes_files()) else { return };
         if id == tree.root {
             self.read(&tree.path);
-        } else if self.invented.is_none() {
+        } else if self.invented.is_none() && !tree.node(id).is(JUNCTION) {
             self.again.push(id);
             self.quiet = false;
             self.next();
@@ -356,7 +429,7 @@ impl Session {
     /// Finds this folder or file, which `News::Found` brings. When it is not in the tree, only the folder it must be in is
     /// read again. What lies somewhere else is read instead of the tree.
     pub fn go_to(&mut self, path: &Path) {
-        if self.deleting.is_some() {
+        if self.changes_files() {
             return;
         }
         self.wanted = Some(path.into());
@@ -421,7 +494,7 @@ impl Session {
 
     /// Back to the drives. Not while something is being deleted.
     pub fn close(&mut self) {
-        if self.deleting.is_some() {
+        if self.changes_files() {
             return;
         }
         self.stop();
@@ -431,7 +504,9 @@ impl Session {
 
     fn forget(&mut self) {
         self.stop_dups();
-        (self.tree, self.groups, self.question, self.asking) = (None, None, None, None);
+        (self.tree, self.question, self.asking) = (None, None, None);
+        self.known = dups::Known { order: self.known.order, ..Default::default() };
+        self.binned.iter_mut().for_each(|b| b.taken = None);
         self.changes.clear();
         self.marked.clear();
         self.above.clear();
@@ -440,6 +515,7 @@ impl Session {
     fn found(&mut self, found: Found, took: Duration) {
         self.forget();
         (self.took, self.by_table, self.note) = (took, found.by_table, found.note);
+        (self.searched, self.denied) = (found.tree.root, found.tree.denied());
         self.tree = Some(Arc::new(found.tree));
         self.find_marks();
         self.load_drives();
@@ -449,24 +525,50 @@ impl Session {
 
     // ---- duplicates
 
-    /// Looks for files with the same content, of `least` bytes and more.
+    /// Looks for files with the same content, of `least` bytes and more. What was found before stays until this is done.
     pub fn find_dups(&mut self, least: u64) {
+        self.find_dups_in(self.tree.as_ref().map_or(0, |t| t.root), least);
+    }
+
+    /// As `find_dups`, but compares only the files in this folder and below it.
+    pub fn find_dups_in(&mut self, folder: u32, least: u64) {
         self.stop_dups();
-        self.groups = None;
         if let Some(tree) = &self.tree {
-            self.dups = Some(dups::start(tree.clone(), least, self.waker()));
+            self.dups = Some((dups::start_in(tree.clone(), folder, least, self.waker()), folder));
         }
     }
 
     /// Shows these groups, for invented data.
     pub fn invent_dups(&mut self, groups: Vec<dups::Group>) {
         self.stop_dups();
-        self.groups = Some(groups);
+        self.found_dups(groups);
+    }
+
+    fn found_dups(&mut self, groups: Vec<dups::Group>) {
+        // something may have been deleted while the search ran
+        if let Some(tree) = &self.tree {
+            self.known.found(tree, groups);
+        }
         self.news.push(News::Dups);
     }
 
+    /// Puts the duplicates in this order, now and whenever others are found: the files of each group, and the groups by their
+    /// first file, or by what deleting all but one would bring where the order is by what they take up.
+    pub fn sort_dups(&mut self, order: Order) {
+        self.known.order = order;
+        if let Some(tree) = &self.tree {
+            self.known.sort(tree);
+        }
+        self.news.push(News::Dups);
+    }
+
+    /// The order the duplicates are in.
+    pub fn dup_order(&self) -> Order {
+        self.known.order
+    }
+
     pub fn stop_dups(&mut self) {
-        if let Some(d) = self.dups.take() {
+        if let Some((d, _)) = self.dups.take() {
             d.p.stop.store(true, Relaxed);
         }
     }
@@ -520,10 +622,10 @@ impl Session {
     /// Prepares the question whether these may go. `News::Asked` tells when it is there.
     pub fn ask(&mut self, ids: Vec<u32>, way: Way) {
         let Some(tree) = self.tree.clone().filter(|_| !self.is_busy() && !ids.is_empty()) else { return };
-        let (stays, groups, wake) = (self.stays.clone(), self.groups.clone().unwrap_or_default(), self.waker());
+        let (stays, known, wake) = (self.stays.clone(), self.known.clone(), self.waker());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let question = question(&tree, ids, way, &stays, &groups);
+            let question = question(&tree, ids, way, &stays, &known);
             // before anyone hears of it: they want to change the tree
             drop(tree);
             let _ = tx.send(question);
@@ -536,10 +638,17 @@ impl Session {
         self.question.as_ref()
     }
 
-    /// The person has answered. With a yes it is `Action::Delete` for the program.
+    /// The person has answered. With a yes it is `Action::Delete` for the program. When a search has found meanwhile that more
+    /// would be lost than the question says, the yes does not count: the question stays, and now says so.
     pub fn answer(&mut self, yes: bool) -> Option<Action> {
-        let q = self.question.take().filter(|q| yes && !q.ids.is_empty())?;
+        let mut q = self.question.take().filter(|q| yes && !q.ids.is_empty())?;
         let tree = self.tree.as_ref()?;
+        let lost = self.known.lost(tree, &q.ids);
+        if lost > q.lost {
+            q.lost = lost;
+            self.question = Some(q);
+            return None;
+        }
         // a folder may have been read again meanwhile
         let there: Vec<u32> = q.ids.into_iter().filter(|&i| !tree.node(i).is(GONE)).collect();
         let paths: Vec<PathBuf> = there.iter().map(|&i| tree.path_of(i)).collect();
@@ -574,6 +683,10 @@ impl Session {
                 report.problems.push((o.why.unwrap_or_default(), o.path));
             }
         }
+        if deleting.way == Way::Bin && self.restore.is_some() && !gone.is_empty() {
+            let entries = gone.iter().map(|&id| (id, tree.path_of(id))).collect();
+            self.binned.push(Binned { entries, taken: Some((tree.taken(&gone), self.known.were(tree, &gone))) });
+        }
         let whole = tree.node(tree.root).alloc;
         let all = gone.contains(&tree.root);
         if !all {
@@ -599,15 +712,73 @@ impl Session {
     /// The tree is a different one now: everything made from it is made again.
     fn changed(&mut self) {
         let Some(tree) = &self.tree else { return };
-        if let Some(g) = &mut self.groups {
-            for g in g.iter_mut() {
-                g.ids.retain(|&i| !tree.node(i).is(GONE));
-            }
-            g.retain(|g| g.ids.len() > 1);
-        }
+        self.known.went(tree);
+        self.denied = tree.denied();
         self.find_marks();
         self.load_drives();
         self.news.push(News::Changed);
+    }
+
+    // ---- bringing back
+
+    pub fn can_undo(&self) -> bool {
+        self.restore.is_some() && self.tree.is_some() && !self.is_busy() && !self.binned.is_empty()
+    }
+
+    /// Brings back what went to the recycle bin last. `News::Restored` tells what became of it.
+    pub fn undo(&mut self) {
+        let Some(restore) = self.restore.clone().filter(|_| self.can_undo()) else { return };
+        let Some(last) = self.binned.pop() else { return };
+        let paths: Vec<PathBuf> = last.entries.iter().map(|e| e.1.clone()).collect();
+        let ((tx, rx), wake) = (mpsc::channel(), self.waker());
+        std::thread::spawn(move || {
+            let _ = tx.send(restore(&paths));
+            wake();
+        });
+        self.back = Some((rx, last));
+    }
+
+    fn apply_restored(&mut self, last: Binned, done: Restored) {
+        let Some(tree) = self.tree.as_mut() else { return };
+        let (mut back, mut report) = (Vec::new(), Report::default());
+        // an answer that is missing is no success
+        for ((id, path), r) in
+            last.entries.into_iter().zip(done.into_iter().chain(std::iter::repeat(Err(String::new()))))
+        {
+            match r {
+                Ok(()) => back.push((id, path)),
+                Err(why) => report.problems.push((why, path)),
+            }
+        }
+        report.done = match &back[..] {
+            [] => String::new(),
+            [(_, path)] => {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                format!("{name} {}", t("ist wieder da.", "is back."))
+            }
+            _ => format!("{} {}", count(back.len() as u64), t("Einträge sind wieder da.", "entries are back.")),
+        };
+        let Some((taken, groups)) = last.taken else {
+            let inside = back.iter().any(|b| b.1.starts_with(&tree.path));
+            self.news.push(News::Restored(Vec::new(), report));
+            if inside {
+                self.read_again(self.tree.as_ref().map_or(0, |t| t.root));
+            }
+            return;
+        };
+        let ids: HashSet<u32> = back.iter().map(|b| b.0).collect();
+        let tree = Arc::make_mut(tree);
+        let again = tree.bring_back(&taken, &ids);
+        // ponytail: files in folders that were read again meanwhile are not in their groups until the next search
+        self.known.came_back(tree, &groups);
+        let ids = back.into_iter().map(|b| b.0).filter(|&i| !tree.node(i).is(GONE)).collect();
+        let root = tree.root;
+        self.changed();
+        self.news.push(News::Restored(ids, report));
+        if again.contains(&root) {
+            return self.read_again(root);
+        }
+        again.into_iter().for_each(|id| self.read_again(id));
     }
 
     // ---- what other threads bring
@@ -633,14 +804,18 @@ impl Session {
             (self.asking, self.question) = (None, Some(q));
             self.news.push(News::Asked);
         }
-        if let Some(g) = self.dups.as_ref().and_then(|d| d.rx.try_recv().ok()) {
-            (self.dups, self.groups) = (None, Some(g));
-            // something may have been deleted while the search ran
-            if let (Some(tree), Some(groups)) = (&self.tree, &mut self.groups) {
-                groups.iter_mut().for_each(|g| g.ids.retain(|&i| !tree.node(i).is(GONE)));
-                groups.retain(|g| g.ids.len() > 1);
+        if let Some((g, folder)) = self.dups.as_ref().and_then(|(job, folder)| Some((job.rx.try_recv().ok()?, *folder)))
+        {
+            (self.dups, self.searched) = (None, folder);
+            self.found_dups(g);
+        }
+        match self.back.as_ref().map(|(rx, _)| rx.try_recv()) {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(done) => {
+                if let Some((_, last)) = self.back.take() {
+                    self.changes.push(Change::Restored(last, done.unwrap_or_default()));
+                }
             }
-            self.news.push(News::Dups);
         }
         self.apply();
         std::mem::take(&mut self.news)
@@ -656,7 +831,7 @@ impl Session {
             (Err(_), Some(_)) if self.quiet => {}
             (Err(e), _) => {
                 self.wanted = None;
-                let title = format!("{} {}", job.path.display(), t("lässt sich nicht lesen", "cannot be read"));
+                let title = format!("{} {}", job.path.display(), cannot_be_read());
                 self.news.push(News::Failed(title, e));
             }
         }
@@ -675,14 +850,24 @@ impl Session {
             return;
         }
         self.since = None;
-        let read = self.changes.iter().any(|c| !matches!(c, Change::Deleted(_)));
+        let read = self.changes.iter().any(|c| matches!(c, Change::Replace(..) | Change::Remove(_)));
         for change in std::mem::take(&mut self.changes) {
             match change {
                 Change::Deleted(outcomes) => self.apply_deleted(outcomes),
+                Change::Restored(last, done) => self.apply_restored(last, done),
                 Change::Replace(id, new) => {
                     let Some(tree) = self.tree.as_mut().filter(|t| !t.node(id).is(GONE)) else { continue };
-                    if Arc::make_mut(tree).replace(id, new) {
+                    let tree = Arc::make_mut(tree);
+                    if tree.replace(id, new) {
+                        self.known.read_again(tree);
                         self.changed();
+                    } else {
+                        let title = format!("{} {}", tree.path_of(id).display(), cannot_be_read());
+                        let why = t(
+                            "Kein Platz mehr für weitere Namen. Bitte alles neu einlesen.",
+                            "No room for more names. Please read everything again.",
+                        );
+                        self.news.push(News::Failed(title, why.into()));
                     }
                 }
                 Change::Remove(id) => {
@@ -706,7 +891,11 @@ impl Drop for Session {
     }
 }
 
-fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, groups: &[dups::Group]) -> Question {
+fn cannot_be_read() -> &'static str {
+    t("lässt sich nicht lesen", "cannot be read")
+}
+
+fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, known: &dups::Known) -> Question {
     let ids = Session::outermost(tree, ids);
     let mut why = stays(tree, &ids).into_iter();
     let mut q = Question { way, ids: Vec::new(), stays: Vec::new(), files: 0, bytes: 0, kept: 0, cloud: 0, lost: 0 };
@@ -734,7 +923,7 @@ fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, groups: &[dups:
             q.kept = q.kept.saturating_add(n.alloc);
         }
     }
-    q.lost = groups.iter().filter(|g| g.ids.iter().all(goes)).count();
+    q.lost = known.lost(tree, &q.ids);
     q
 }
 
@@ -883,6 +1072,236 @@ mod tests {
         s.deleted(vec![Outcome { path: dir.join("a"), left: Left::Nothing, why: None }]);
         settle(&mut s);
         assert_eq!(s.groups().unwrap().len(), 1);
+    }
+
+    /// Three files with the same content: `eins/a`, `zwei/b` and `c`.
+    fn copies(dir: &Path) {
+        for name in ["eins/a", "zwei/b", "c"] {
+            write(dir.join(name), 6);
+        }
+    }
+
+    fn id(s: &Session, dir: &Path, name: &str) -> u32 {
+        s.tree().unwrap().find(&[dir.join(name)])[0].unwrap_or_else(|| panic!("{name}"))
+    }
+
+    fn delete(s: &mut Session, dir: &Path, names: &[&str], way: Way, bin: Option<&Path>) {
+        s.ask(names.iter().map(|name| id(s, dir, name)).collect(), way);
+        while s.question().is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+            s.news();
+        }
+        let mut going = s.answer(true);
+        // a search may have ended since the question was made
+        if going.is_none() {
+            going = s.answer(true);
+        }
+        let Some(Action::Delete { paths, .. }) = going else { panic!() };
+        assert!(s.going().count() == paths.len());
+        for path in &paths {
+            match bin {
+                Some(bin) => std::fs::rename(path, bin.join(path.file_name().unwrap())).unwrap(),
+                None if path.is_dir() => std::fs::remove_dir_all(path).unwrap(),
+                None => std::fs::remove_file(path).unwrap(),
+            }
+        }
+        s.deleted(paths.into_iter().map(|path| Outcome { path, left: Left::Nothing, why: None }).collect());
+    }
+
+    /// Whatever happened since files alike were found, as long as this is the same tree: the last ones do not go without
+    /// the question saying so.
+    #[test]
+    fn the_last_copy_is_never_forgotten() {
+        type Step = fn(&mut Session, &Path);
+        let settled: Step = |s, _| _ = settle(s);
+        let search: Step = |s, _| s.find_dups(1);
+        // a step that is not the last may end or not before the next one begins
+        let steps: [(&str, &[Step]); 14] = [
+            ("nothing", &[]),
+            ("a search runs", &[search]),
+            ("a search is stopped", &[search, |s, _| s.stop_dups()]),
+            ("a search ends", &[search, settled]),
+            ("a search for larger files ends", &[|s, _| s.find_dups(1 << 20), settled]),
+            ("a search in another folder ends", &[|s, dir| s.find_dups_in(id(s, dir, "eins"), 1), settled]),
+            ("a folder is read again", &[|s, dir| s.read_again(id(s, dir, "eins")), settled]),
+            (
+                "one after the other is",
+                &[
+                    |s, dir| s.read_again(id(s, dir, "eins")),
+                    settled,
+                    |s, dir| s.read_again(id(s, dir, "zwei")),
+                    settled,
+                ],
+            ),
+            ("read again during a search", &[search, |s, dir| s.read_again(id(s, dir, "eins")), settled]),
+            (
+                "a copy goes during a search",
+                &[search, |s, dir| delete(s, dir, &["eins/a"], Way::ForGood, None), settled],
+            ),
+            (
+                "one after the other goes",
+                &[
+                    |s, dir| delete(s, dir, &["eins/a"], Way::ForGood, None),
+                    settled,
+                    |s, dir| delete(s, dir, &["c"], Way::ForGood, None),
+                    settled,
+                ],
+            ),
+            ("a folder and a file go", &[|s, dir| delete(s, dir, &["eins", "c"], Way::ForGood, None), settled]),
+            (
+                "deleting is stopped",
+                &[
+                    |s, dir| {
+                        s.ask(vec![id(s, dir, "eins/a"), id(s, dir, "c")], Way::ForGood);
+                        settle(s);
+                        s.answer(true).unwrap();
+                        s.deleted(Vec::new());
+                    },
+                    settled,
+                ],
+            ),
+            (
+                "a folder went only in part",
+                &[
+                    |s, dir| {
+                        s.ask(vec![id(s, dir, "eins")], Way::ForGood);
+                        settle(s);
+                        s.answer(true).unwrap();
+                        s.deleted(vec![Outcome { path: dir.join("eins"), left: Left::Some, why: Some("x".into()) }]);
+                    },
+                    settled,
+                ],
+            ),
+        ];
+        for (what, steps) in steps {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = scan::tidy(dir.path().to_str().unwrap());
+            copies(&dir);
+            let mut s = session("");
+            s.read(&dir);
+            settle(&mut s);
+            s.find_dups(1);
+            settle(&mut s);
+            assert_eq!(s.groups().unwrap()[0].ids.len(), 3);
+            for step in steps {
+                step(&mut s, &dir);
+            }
+            let tree = s.tree().unwrap().clone();
+            let files: Vec<u32> = tree.below(0).filter(|&i| !tree.node(i).is_dir()).collect();
+            let folders: Vec<u32> =
+                files.iter().map(|&i| if tree.name(i) == "c" { i } else { tree.node(i).parent }).collect();
+            drop(tree);
+            assert!(!files.is_empty(), "{what}");
+            for ids in [files.clone(), folders.clone(), [files, folders].concat()] {
+                s.ask(ids, Way::Bin);
+                settle(&mut s);
+                let q = s.question().unwrap();
+                assert!(q.lost == 1 && q.is_serious(), "{what}: {q:?}");
+            }
+        }
+    }
+
+    /// While the person reads the question, a search finds that these are the last ones.
+    #[test]
+    fn a_yes_counts_only_for_what_was_asked() {
+        let mut s = session("");
+        s.invent(Vec::new(), sample(), Duration::ZERO);
+        s.read(Path::new(TOP));
+        s.ask(vec![2, 3], Way::Bin);
+        settle(&mut s);
+        assert_eq!(s.question().unwrap().lost, 0);
+        s.invent_dups(vec![dups::Group { size: 9, ids: vec![2, 3] }]);
+        assert!(s.answer(true).is_none() && s.question().unwrap().lost == 1);
+        assert!(matches!(s.answer(true), Some(Action::Delete { .. })));
+    }
+
+    /// Into the list of the duplicates, the last deletion first, whatever was read in between.
+    #[test]
+    fn what_went_to_the_bin_can_be_brought_back() {
+        let (dir, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (dir, bin) = (scan::tidy(dir.path().to_str().unwrap()), bin.path().to_path_buf());
+        copies(&dir);
+        let mut s = session("");
+        s.read(&dir);
+        settle(&mut s);
+        s.find_dups(1);
+        settle(&mut s);
+        let state = |s: &Session| {
+            let n = s.tree().unwrap().node(0);
+            (s.groups().map(<[_]>::to_vec), n.files, n.alloc, n.dirs)
+        };
+        // without a way back nothing is offered
+        delete(&mut s, &dir, &["c"], Way::Bin, Some(&bin));
+        settle(&mut s);
+        assert!(!s.can_undo());
+        std::fs::rename(bin.join("c"), dir.join("c")).unwrap();
+        s.read(&dir);
+        settle(&mut s);
+        s.find_dups(1);
+        settle(&mut s);
+        let from = bin.clone();
+        s.restore = Some(Arc::new(move |paths| {
+            let one =
+                |p: &PathBuf| std::fs::rename(from.join(p.file_name().unwrap()), p).map_err(|_| "leer".to_string());
+            paths.iter().map(one).collect()
+        }));
+        let undo = |s: &mut Session| {
+            assert!(s.can_undo());
+            s.undo();
+            assert!(s.is_restoring() && s.is_busy() && !s.can_undo());
+            // the tree stays meanwhile
+            s.close();
+            let news = settle(s);
+            news.into_iter().find_map(|n| if let News::Restored(ids, r) = n { Some((ids, r)) } else { None }).unwrap()
+        };
+        let whole = state(&s);
+        // a file, then the folder of another
+        delete(&mut s, &dir, &["eins/a"], Way::Bin, Some(&bin));
+        settle(&mut s);
+        let one = state(&s);
+        delete(&mut s, &dir, &["zwei"], Way::Bin, Some(&bin));
+        settle(&mut s);
+        assert!(s.groups().unwrap().is_empty());
+        undo(&mut s);
+        assert_eq!(state(&s), one);
+        let (ids, report) = undo(&mut s);
+        assert_eq!((state(&s), ids), (whole, vec![id(&s, &dir, "eins/a")]));
+        assert!(report.done == "a ist wieder da." && report.problems.is_empty() && !s.can_undo());
+        // the folder was read again, then everything
+        delete(&mut s, &dir, &["eins/a"], Way::Bin, Some(&bin));
+        settle(&mut s);
+        s.read_again(id(&s, &dir, "eins"));
+        settle(&mut s);
+        undo(&mut s);
+        assert_eq!(state(&s).1, 3);
+        delete(&mut s, &dir, &["c"], Way::Bin, Some(&bin));
+        settle(&mut s);
+        s.read_again(0);
+        settle(&mut s);
+        assert_eq!(state(&s).1, 2);
+        assert!(undo(&mut s).0.is_empty());
+        assert_eq!(state(&s).1, 3);
+        // for good is for good, and what is not in the recycle bin any more is said
+        delete(&mut s, &dir, &["c"], Way::ForGood, None);
+        settle(&mut s);
+        assert!(!s.can_undo());
+        delete(&mut s, &dir, &["eins/a", "zwei/b"], Way::Bin, Some(&bin));
+        settle(&mut s);
+        std::fs::remove_file(bin.join("a")).unwrap();
+        let (ids, report) = undo(&mut s);
+        assert_eq!((ids, report.done), (vec![id(&s, &dir, "zwei/b")], "b ist wieder da.".into()));
+        assert_eq!(report.problems, [("leer".to_string(), dir.join("eins/a"))]);
+    }
+
+    #[test]
+    fn a_junction_is_not_read_again() {
+        let mut b = tree::Builder::new(TOP);
+        let link = b.add(0, "Verweis", tree::Kind::Folder, 0);
+        b.flag(link, JUNCTION);
+        let mut s = session("");
+        s.tree = Some(Arc::new(b.build()));
+        s.read_again(link);
+        assert!(!s.is_busy());
     }
 
     /// The program knows of something that came after reading. Only the folder it is in is read again.
