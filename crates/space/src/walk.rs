@@ -145,10 +145,13 @@ fn one_drive(path: &Path, p: &Progress) -> Result<Tree, String> {
 /// | 560,000 files in 39,000 folders       | 0.23       | 0.27       |
 ///
 /// So more only helps where a few folders hold very many files, and there it is a matter of hundredths.
+///
+/// Later, with threads that stay, 2.4 million files in 340,000 folders took 2.7 s with 16 threads, 2.5 s with 12 and
+/// 2.9 s with 8. Many small folders in the profile of a person took 0.34, 0.35 and 0.40 s.
 // ponytail: not measured under Linux, there it stays one for each core
 #[cfg(windows)]
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 16))
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 12))
 }
 
 #[cfg(target_os = "linux")]
