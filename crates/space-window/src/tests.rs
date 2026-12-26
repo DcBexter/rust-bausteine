@@ -181,16 +181,203 @@ fn a_session() {
 
     rig.get_by_role_and_label(Role::Tab, "Duplikate").click();
     rig.run_steps(2);
-    rig.get_by_label("Duplikate suchen").click();
+    rig.get_by_label("Alles durchsuchen").click();
     rig.run_steps(1);
     until(&mut rig, |v| v.session.groups().is_some_and(|g| g.len() == 1));
-    rig.get_by_label("Alle bis auf die neueste markieren").click();
+    rig.get_by_label("Markieren").click();
+    rig.run_steps(3);
+    rig.get_by_label_contains("Alle bis auf die neueste").click();
     rig.run_steps(3);
     assert_eq!(rig.state().view.sel.sum.0, 1);
     rig.get_by_label("Neu einlesen (F5)").click();
     rig.run_steps(1);
     until(&mut rig, |v| !v.session.is_busy());
     assert!(rig.state().view.sel.ids.is_empty() && rig.state().view.session.groups().is_none());
+}
+
+/// `X:` ─ Ordner ─ eins.bin 40 GB; zwei.bin, the same; gesperrt; Verweis ─ a junction
+fn small() -> Tree {
+    let mut b = Builder::new("X:");
+    let dir = b.add(0, "Ordner", Kind::Folder, 0);
+    b.add(dir, "eins.bin", Kind::File(40 << 30), 1_700_000_000);
+    b.add(0, "zwei.bin", Kind::File(40 << 30), 1_600_000_000);
+    let locked = b.add(0, "gesperrt", Kind::Folder, 0);
+    b.flag(locked, space::tree::DENIED);
+    let link = b.add(0, "Verweis", Kind::Folder, 0);
+    b.flag(link, space::tree::JUNCTION);
+    b.build()
+}
+
+fn alike(size: u64, groups: &[&[u32]]) -> Vec<space::dups::Group> {
+    groups.iter().map(|&ids| space::dups::Group { size, ids: ids.into() }).collect()
+}
+
+fn chosen(rig: &Rig) -> Vec<u32> {
+    let mut ids: Vec<u32> = rig.state().view.sel.ids.iter().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn duplicates_are_marked_by_folder() {
+    let mut rig = shown(small(), vec2(720.0, 460.0));
+    rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.run_steps(3);
+    for (entry, ids) in
+        [("1 Datei · 40,0 GB", [2]), ("Alle bis auf die älteste", [2]), ("Alle bis auf die neueste", [3])]
+    {
+        rig.get_by_label("Markieren").click();
+        rig.run_steps(3);
+        assert!(rig.state().view.spare.is_some());
+        rig.get_by_label_contains(entry).click();
+        rig.run_steps(4);
+        assert_eq!((chosen(&rig), rig.state().view.spare.is_some()), (ids.into(), false), "{entry}");
+    }
+}
+
+/// The folder that is chosen among the folders is the one that is searched, and one can read that before and after.
+#[test]
+fn duplicates_are_looked_for_in_the_chosen_folder() {
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    let shows = |rig: &mut Rig, tab, wanted: &str| {
+        rig.state_mut().view.tab = tab;
+        rig.run_steps(3);
+        assert!(rig.query_all_by_label_contains(wanted).next().is_some(), "{wanted}");
+    };
+    let pick = |rig: &mut Rig, tab, id, m| {
+        rig.state_mut().view.tab = tab;
+        rig.state_mut().view.todo.push(Do::Pick(id, m));
+        rig.run_steps(3);
+        rig.state().view.dups_in
+    };
+    rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
+    shows(&mut rig, Tab::Folders, "Ordner anklicken, um nur darin");
+    shows(&mut rig, Tab::Dups, "Alles durchsuchen");
+    assert_eq!(pick(&mut rig, Tab::Folders, 1, Modifiers::NONE), 1);
+    shows(&mut rig, Tab::Folders, "sucht jetzt nur in „Ordner“");
+    // neither a file of another list nor a look at it changes the folder
+    assert_eq!(pick(&mut rig, Tab::Dups, 3, Modifiers::NONE), 1);
+    shows(&mut rig, Tab::Dups, "Nur „Ordner“ durchsuchen");
+    shows(&mut rig, Tab::Dups, "Überall: 1 Datei, 40,0 GB zu viel");
+    // a file, a junction and several entries are no folder to search
+    for id in [3, 5] {
+        assert_eq!(pick(&mut rig, Tab::Folders, id, Modifiers::NONE), 0);
+    }
+    pick(&mut rig, Tab::Folders, 1, Modifiers::NONE);
+    assert_eq!(pick(&mut rig, Tab::Folders, 4, Modifiers::COMMAND), 0);
+    // from the menu of a folder
+    let at = row(&rig, "Ordner").left_center() + vec2(60.0, 0.0);
+    click(&mut rig, at, egui::PointerButton::Secondary);
+    rig.get_by_label_contains("Duplikate in diesem Ordner suchen").click();
+    rig.run_steps(2);
+    until(&mut rig, |v| v.session.comparing().is_none());
+    assert_eq!((rig.state().view.tab, rig.state().view.dups_in), (Tab::Dups, 1));
+    shows(&mut rig, Tab::Dups, "In „Ordner“: keine Duplikate gefunden.");
+}
+
+#[test]
+fn duplicates_are_sorted_by_column() {
+    // the big ones bring less, as there are only two of them
+    let mut b = Builder::new("X:");
+    for (name, size) in [("m", 5), ("z", 5), ("n", 5), ("c", 8), ("b", 8)] {
+        b.add(0, name, Kind::File(size), 0);
+    }
+    let mut rig = shown(b.build(), vec2(1280.0, 800.0));
+    let found = || [alike(5, &[&[1, 2, 3]]), alike(8, &[&[4, 5]])].concat();
+    rig.state_mut().view.session.invent_dups(found());
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.run_steps(3);
+    let order = |rig: &Rig| rig.state().view.in_front();
+    for (col, wanted) in [("Name", [5, 4, 1, 3, 2]), ("Name", [2, 3, 1, 4, 5]), ("Größe", [4, 5, 1, 2, 3])] {
+        rig.get_by_role_and_label(Role::ColumnHeader, col).click();
+        rig.run_steps(3);
+        assert_eq!(order(&rig), wanted, "{col}");
+    }
+    // what a new search finds comes in the same order
+    rig.state_mut().view.session.invent_dups(found());
+    rig.run_steps(3);
+    assert_eq!(order(&rig), [4, 5, 1, 2, 3]);
+}
+
+/// The rows may be others then. What is no longer in the list is not chosen any more, and the keys go on from there.
+#[test]
+fn the_keys_stay_in_the_list_when_a_search_ends() {
+    for (what, start, found, chosen_then, below) in [
+        ("one group more", 3, &[&[5, 6][..], &[3, 4], &[1, 2]][..], &[1, 3, 5][..], 4),
+        ("one group less", 3, &[&[1, 2]], &[1], 2),
+        ("another group in its place", 2, &[&[3, 4], &[5, 6]], &[5], 3),
+    ] {
+        let mut b = Builder::new("X:");
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            b.add(0, name, Kind::File(9), 0);
+        }
+        let mut rig = shown(b.build(), vec2(1280.0, 800.0));
+        rig.state_mut().view.session.invent_dups(alike(9, &[&[1, 2], &[3, 4]]));
+        rig.state_mut().view.tab = Tab::Dups;
+        rig.run_steps(3);
+        key(&mut rig, Modifiers::NONE, Key::Home);
+        rig.state_mut().view.pick(start, Modifiers::NONE);
+        rig.state_mut().view.sel.ids.extend([1, 5]);
+        rig.state_mut().view.session.invent_dups(alike(9, found));
+        rig.run_steps(3);
+        assert_eq!(chosen(&rig), chosen_then, "{what}");
+        let (list, rows) = (rig.state().view.list, rig.state().view.in_front());
+        assert_eq!(rig.ctx.memory(|m| m.focused()), list, "{what}");
+        key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+        assert_eq!(rig.state().view.sel.cur, below, "{what}: {rows:?}");
+    }
+}
+
+/// By keyboard: to the recycle bin, and back to where it was.
+#[test]
+fn what_went_to_the_bin_comes_back() {
+    let mut rig = shown(small(), vec2(1000.0, 700.0));
+    assert!(rig.query_by_label_contains("Rückgängig").is_none());
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    rig.state_mut().view.session.restore = Some(Arc::new(move |paths| {
+        wait.lock().unwrap().recv().unwrap();
+        paths.iter().map(|p| if p.ends_with("zwei.bin") { Err("Nicht mehr da.".into()) } else { Ok(()) }).collect()
+    }));
+    rig.run_steps(2);
+    let undo = |rig: &Rig| !rig.get_by_label_contains("Rückgängig").accesskit_node().is_disabled();
+    assert!(!undo(&rig));
+    rig.state_mut().view.pick(1, Modifiers::NONE);
+    rig.state_mut().view.pick(3, Modifiers::COMMAND);
+    key(&mut rig, Modifiers::NONE, Key::Delete);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.state_mut().view.todo.push(Do::Answer(true));
+    rig.run_steps(2);
+    let gone = ["X:/Ordner", "X:/zwei.bin"].map(|path| Outcome { path: path.into(), left: Left::Nothing, why: None });
+    rig.state_mut().view.session.deleted(gone.into());
+    until(&mut rig, |v| !v.session.is_busy());
+    assert!(undo(&rig) && rig.state().view.rows.len() == 3);
+    key(&mut rig, Modifiers::COMMAND, Key::Z);
+    rig.get_by_label("Wird aus dem Papierkorb zurückgeholt …");
+    assert!(!undo(&rig));
+    go.send(()).unwrap();
+    until(&mut rig, |v| v.message.is_some());
+    let view = &rig.state().view;
+    assert_eq!((chosen(&rig), view.rows.len(), &*view.note), (vec![1], 4, "Ordner ist wieder da."));
+    rig.get_by_label_contains("Nicht alles ließ sich zurückholen");
+    rig.get_by_label("Nicht mehr da.");
+}
+
+#[test]
+fn a_locked_folder_is_explained() {
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    rig.ctx.all_styles_mut(|s| {
+        (s.interaction.tooltip_delay, s.interaction.show_tooltips_only_when_still) = (0.0, false);
+    });
+    rig.get_by_label("1 Ordner nicht lesbar");
+    let (sign, _) =
+        texts(&rig).into_iter().filter(|t| t.0 == egui_look::icon::LOCK_SIMPLE).map(|t| (t.1, ())).next().unwrap();
+    for (at, there) in [(sign + vec2(-4.0, 6.0), true), (sign + vec2(200.0, 6.0), false)] {
+        rig.hover_at(at);
+        rig.run_steps(4);
+        assert_eq!(texts(&rig).iter().any(|t| t.0.starts_with("Nicht lesbar: ")), there);
+    }
 }
 
 #[test]

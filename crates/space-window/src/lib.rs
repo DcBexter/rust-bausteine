@@ -24,6 +24,7 @@ mod rows;
 use egui::{Color32, Context, Key, Modifiers, Ui};
 use egui_look::sizes;
 use serde::{Deserialize, Serialize};
+use space::dups::{Spare, Which};
 use space::map::{self, FREE, Map, Tile};
 use space::search::{self, Hits, Order, Query};
 use space::text::t;
@@ -82,9 +83,11 @@ pub(crate) enum Do {
     ZoomOut,
     Only(Option<u32>),
     FilesOf(u32),
-    FindDups,
+    /// Looks for duplicates in this folder.
+    FindDups(u32),
     StopDups,
-    MarkSpare,
+    Mark(Which),
+    Undo,
     Open,
     Reveal,
     CopyPath,
@@ -169,6 +172,10 @@ pub struct View {
     files: Files,
     /// A line for each group, then its files.
     lines: Vec<Result<u32, usize>>,
+    /// Duplicates are looked for in the folder that was chosen last among the folders, otherwise everywhere.
+    dups_in: u32,
+    /// The folders to choose duplicates by, as long as that menu is open: too much work for each frame.
+    spare: Option<Vec<Spare>>,
     tiles: Tiles,
     only: Option<u32>,
     /// For each type its colour, and the types in the order of what they take up.
@@ -265,6 +272,8 @@ impl View {
             scroll: false,
             files: Files::default(),
             lines: Vec::new(),
+            dups_in: 0,
+            spare: None,
             tiles: Tiles::default(),
             only: None,
             colors: Vec::new(),
@@ -336,6 +345,12 @@ impl View {
     /// What can be done with what is chosen, for the menu of a program that has one.
     pub fn edit(&mut self, ui: &mut Ui) {
         let Some(tree) = self.session.tree().cloned() else { return };
+        if self.session.restore.is_some() {
+            if parts::item(ui, self.session.can_undo(), t("Rückgängig", "Undo"), t("Strg+Z", "Ctrl+Z")) {
+                self.todo.push(Do::Undo);
+            }
+            ui.separator();
+        }
         if self.sel.cur != NONE && !self.sel.ids.is_empty() {
             let (cur, in_list) = (self.sel.cur, self.tab != Tab::Folders);
             let mut rows = rows::Rows {
@@ -381,7 +396,13 @@ impl View {
                 News::Found(id) => self.reveal(id),
                 News::Dups => self.make_lines(),
                 News::Asked => self.asked(),
-                News::Deleted(report) => self.deleted(report),
+                News::Deleted(report) => {
+                    self.told(report, t("Nicht alles ließ sich löschen", "Not everything could be deleted"));
+                }
+                News::Restored(ids, report) => {
+                    self.choose_again(ids);
+                    self.told(report, t("Nicht alles ließ sich zurückholen", "Not everything could be brought back"));
+                }
             }
         }
         if let Some(hits) = self.files.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -401,6 +422,7 @@ impl View {
         self.files = Files { order: self.files.order, ..Default::default() };
         self.tiles = Tiles { root: tree.root, tex: self.tiles.tex.take(), ..Default::default() };
         (self.only, self.scroll, self.sel.was_at, self.type_cur) = (None, false, 0, NONE);
+        self.dups_in = tree.root;
         self.choose([]);
         (self.sel.cur, self.sel.anchor) = (tree.root, tree.root);
         self.note.clear();
@@ -413,7 +435,11 @@ impl View {
         let Some(tree) = self.session.tree().cloned() else { return };
         self.version += 1;
         self.sel.ids.retain(|&i| !tree.node(i).is(GONE));
-        if self.sel.cur != NONE && tree.node(self.sel.cur).is(GONE) {
+        if tree.node(self.dups_in).is(GONE) {
+            self.dups_in = tree.root;
+        }
+        // of the duplicates also those go that are left alone, `make_lines` sees to that
+        if self.sel.cur != NONE && tree.node(self.sel.cur).is(GONE) && self.tab != Tab::Dups {
             // the lists still are as they were before
             let before = self.in_front().into_iter().take_while(|&i| i != self.sel.cur);
             self.sel.was_at = before.filter(|&i| !tree.node(i).is(GONE)).count();
@@ -441,10 +467,16 @@ impl View {
     }
 
     fn make_lines(&mut self) {
+        let before = if self.tab == Tab::Dups { self.in_front() } else { Vec::new() };
         let groups = self.session.groups().unwrap_or_default().iter().enumerate();
         let lines = groups.flat_map(|(g, x)| std::iter::once(Err(g)).chain(x.ids.iter().map(|&i| Ok(i))));
         self.lines = lines.take(MOST_ROWS).collect();
         if self.tab == Tab::Dups {
+            let now: HashSet<u32> = self.in_front().into_iter().collect();
+            if !now.contains(&self.sel.cur) && before.contains(&self.sel.cur) {
+                let above = before.iter().take_while(|&&i| i != self.sel.cur);
+                self.sel.was_at = above.filter(|i| now.contains(i)).count();
+            }
             self.only_seen();
         }
     }
@@ -466,14 +498,27 @@ impl View {
         }
     }
 
-    fn deleted(&mut self, report: space::Report) {
+    /// Chooses what came back, so that one sees where it is.
+    fn choose_again(&mut self, ids: Vec<u32>) {
+        let Some(tree) = self.session.tree().cloned().filter(|_| !ids.is_empty()) else { return };
+        self.open.extend(ids.iter().flat_map(|&i| tree.above(i)));
+        self.rows_stale = true;
+        (self.sel.cur, self.sel.anchor, self.scroll) = (ids[0], ids[0], true);
+        self.choose(ids);
+        self.aim();
+        // the list of files comes later
+        if self.tab != Tab::Files {
+            self.only_seen();
+        }
+    }
+
+    fn told(&mut self, report: space::Report, title: &str) {
         self.note = report.done;
         if self.session.tree().is_none() && !self.note.is_empty() {
             self.tell(t("Fertig", "Done"), vec![self.note.clone()], false);
         }
         if !report.problems.is_empty() {
             let lines = report.problems.iter().flat_map(|(why, path)| [path.display().to_string(), why.clone()]);
-            let title = t("Nicht alles ließ sich löschen", "Not everything could be deleted");
             self.tell(title, lines.filter(|l| !l.is_empty()).collect(), true);
         }
     }
@@ -630,7 +675,7 @@ impl View {
                     self.choose(more);
                 }
                 self.sel.cur = id;
-                return;
+                return self.aim();
             }
         }
         if m.command {
@@ -642,6 +687,14 @@ impl View {
             self.choose([id]);
         }
         (self.sel.cur, self.sel.anchor) = (id, id);
+        self.aim();
+    }
+
+    /// What is chosen in the other lists changes nothing about where duplicates are looked for.
+    fn aim(&mut self) {
+        let Some(tree) = self.session.tree().filter(|_| self.tab == Tab::Folders) else { return };
+        let one = self.sel.ids.iter().copied().find(|&i| self.sel.ids.len() == 1 && tree.can_go_in(i));
+        self.dups_in = one.unwrap_or(tree.root);
     }
 
     fn reveal(&mut self, id: u32) {
@@ -689,6 +742,9 @@ impl View {
             self.todo.push(Do::Delete(Way::ForGood));
         } else if hit(Modifiers::NONE, Key::Delete) {
             self.todo.push(Do::Delete(Way::Bin));
+        }
+        if hit(Modifiers::COMMAND, Key::Z) {
+            self.todo.push(Do::Undo);
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.todo.push(Do::CopyPath);
@@ -829,12 +885,16 @@ impl View {
             }
             Do::Only(e) => self.only = e,
             Do::FilesOf(e) => (self.files.only, self.files.stale, self.tab) = (Some(e), true, Tab::Files),
-            Do::FindDups => {
-                self.session.find_dups(self.settings.dup_least);
-                self.make_lines();
+            Do::FindDups(folder) => {
+                (self.tab, self.dups_in) = (Tab::Dups, folder);
+                self.session.find_dups_in(folder, self.settings.dup_least);
             }
             Do::StopDups => self.session.stop_dups(),
-            Do::MarkSpare => self.mark_spare(),
+            Do::Mark(which) => self.mark(which),
+            Do::Undo => {
+                self.note.clear();
+                self.session.undo();
+            }
             Do::Open => self.actions.extend(self.cur_path().map(Action::Open)),
             Do::Reveal => self.actions.extend(self.cur_path().map(Action::Reveal)),
             Do::Properties => self.actions.extend(self.cur_path().map(Action::Properties)),
@@ -866,10 +926,10 @@ impl View {
         }
     }
 
-    /// Of each group all but the newest file.
-    fn mark_spare(&mut self) {
+    /// Of each group these files.
+    fn mark(&mut self, which: Which) {
         let (Some(tree), Some(groups)) = (self.session.tree(), self.session.groups()) else { return };
-        let ids: Vec<u32> = groups.iter().flat_map(|g| g.all_but_newest(tree)).collect();
+        let ids: Vec<u32> = groups.iter().flat_map(|g| g.which(tree, which)).collect();
         self.sel.cur = ids.first().copied().unwrap_or(NONE);
         self.sel.anchor = self.sel.cur;
         self.choose(ids);

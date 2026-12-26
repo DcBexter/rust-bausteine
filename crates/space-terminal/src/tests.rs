@@ -23,8 +23,10 @@ fn picture(v: &mut View) -> String {
     picture_of(v, 110, 20)
 }
 
+/// As in a program, everything is drawn before the next key.
 fn press(v: &mut View, keys: &[KeyCode]) {
     for &k in keys {
+        picture(v);
         v.key(k.into());
         // the question comes from another thread
         settle(v);
@@ -400,4 +402,95 @@ fn pictures() {
     println!("{}", picture_of(&mut v, 80, 24));
     press(&mut v, &[KeyCode::Esc, KeyCode::Down, KeyCode::Char('d')]);
     println!("{}", picture_of(&mut v, 80, 12));
+}
+
+/// What cannot be read must not be answered with yes, and whoever types on while a question comes up has not read it.
+#[test]
+fn the_question_is_seen_as_a_whole_or_nothing_goes() {
+    let (_keep, dir) = folder();
+    let long = format!("e {}.bin", "langer Name ".repeat(8));
+    let names = ["a.bin", "b.bin", "c.bin", "d.bin", &long, "bleibt"];
+    for (i, name) in names.iter().enumerate() {
+        std::fs::write(dir.join(name), vec![i as u8 / 3; 9_000]).unwrap();
+    }
+    let mut v = view();
+    v.dup_least = 1;
+    v.go_to(&dir);
+    settle(&mut v);
+    press(&mut v, &[KeyCode::Char('u')]);
+    press(&mut v, &[KeyCode::Char(' '); 6]);
+    v.key(KeyCode::Char('D').into());
+    settle(&mut v);
+    v.key(KeyCode::Char('j').into());
+    assert!(v.actions().is_empty() && v.session.question().is_some(), "it was not on the screen yet");
+    // the sentences without the frame, however they are broken into rows
+    let asked = |v: &mut View, width: u16, height: u16| {
+        let p = picture_of(v, width, height);
+        let inside = |l: &str| Some(format!("{} ", l.split_once('│')?.1.rsplit_once('│')?.0));
+        let framed: String = p.lines().filter_map(inside).collect();
+        let words = if framed.is_empty() { p.replace('"', " ") } else { framed };
+        (words.split_whitespace().collect::<Vec<_>>().join(" "), p)
+    };
+    for (width, height) in [(80, 12), (80, 14), (46, 14), (72, 10), (110, 30)] {
+        let (text, p) = asked(&mut v, width, height);
+        for part in ["weitere: ", "KB · 5 Dateien", "Das braucht das System.", "rückgängig machen.", "j ja Esc nein"]
+        {
+            assert!(text.contains(part), "{part}\n{p}");
+        }
+        assert!(v.seen);
+    }
+    // too small for that: yes does nothing, but once there is room it can be said
+    for (width, height) in [(80, 6), (40, 9), (12, 24), (1, 1)] {
+        let (text, p) = asked(&mut v, width, height);
+        assert!(width < 40 || text.contains("zu klein") && text.contains("Esc"), "{p}");
+        v.key(KeyCode::Char('j').into());
+        assert!(v.actions().is_empty() && v.session.question().is_some(), "{p}");
+    }
+    picture_of(&mut v, 80, 14);
+    v.key(KeyCode::Char('j').into());
+    assert_eq!(obey(&mut v).len(), 1);
+    assert!(names.iter().filter(|name| dir.join(name).exists()).eq(&["bleibt"]));
+}
+
+/// The first yes did not know what the search found behind the question.
+#[test]
+fn a_search_ends_behind_the_question() {
+    let mut b = Builder::new("X:");
+    let ids = ["a", "b"].map(|name| b.add(0, name, Kind::File(9), 0));
+    let mut v = view();
+    v.session.invent(Vec::new(), b.build(), Duration::ZERO);
+    v.go_to(Path::new("X:"));
+    settle(&mut v);
+    v.session.ask(ids.into(), Way::ForGood);
+    settle(&mut v);
+    picture(&mut v);
+    v.session.invent_dups(vec![space::dups::Group { size: 9, ids: ids.into() }]);
+    press(&mut v, &[KeyCode::Char('j')]);
+    assert!(v.actions().is_empty() && picture(&mut v).contains("keine Datei übrig bleibt: 1"), "{}", picture(&mut v));
+    press(&mut v, &[KeyCode::Char('j')]);
+    assert_eq!(v.actions().len(), 1);
+}
+
+#[test]
+fn new_duplicates_take_a_new_search() {
+    let (_keep, dir) = folder();
+    std::fs::create_dir(dir.join("eins")).unwrap();
+    std::fs::write(dir.join("eins/a"), vec![1; 9_000]).unwrap();
+    let mut v = view();
+    v.go_to(&dir);
+    settle(&mut v);
+    press(&mut v, &[KeyCode::Enter, KeyCode::Char('r')]);
+    assert!(!picture(&mut v).contains("Neue Duplikate"), "nobody has looked for any");
+    press(&mut v, &[KeyCode::Char('u'), KeyCode::Esc, KeyCode::Char('r')]);
+    assert!(v.dir != 0 && picture(&mut v).contains("Neue Duplikate hier findet erst eine neue Suche"));
+}
+
+/// A program with a page of its own for the keys.
+#[test]
+fn help_can_be_left_to_the_program() {
+    let mut v = view();
+    v.own_help = true;
+    assert!(!v.key(KeyCode::Char('?').into()) && v.message.is_none());
+    v.own_help = false;
+    assert!(v.key(KeyCode::Char('?').into()) && v.message.is_some());
 }

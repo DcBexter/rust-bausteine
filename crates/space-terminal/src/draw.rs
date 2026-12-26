@@ -140,7 +140,7 @@ impl View {
             None => self.drive_rows(f, body, shown),
         }
         if let (Some(tree), Some(q)) = (self.session.tree(), self.session.question()) {
-            question(f, area, tree, q);
+            self.seen = question(f, area, tree, q);
         }
         if let Some(m) = &mut self.message {
             message(f, area, m);
@@ -201,7 +201,7 @@ impl View {
                 ("o", t("öffnen", "open"), 7),
                 ("e", t("zeigen", "show"), 7),
                 ("c", t("Pfad kopieren", "copy path"), 8),
-                ("?", t("alle Tasten", "all keys"), 0),
+                ("?", if self.own_help { t("Hilfe", "help") } else { t("alle Tasten", "all keys") }, 0),
             ];
             let mark = self.rows.get(self.at).and_then(|&id| self.session.mark(id));
             if mark.is_some() {
@@ -529,20 +529,33 @@ fn message(f: &mut Frame, all: Rect, m: &mut Message) {
     in_front(f, all, &title, Color::Yellow, lines.into_iter().skip(m.top).take(room).collect());
 }
 
-fn question(f: &mut Frame, all: Rect, tree: &Tree, q: &Question) {
-    let (for_good, width) = (q.way == Way::ForGood, box_width(all));
-    let mut what = Vec::new();
-    for &i in q.ids.iter().take(3) {
+/// The first of the names, each with its folder where there is room for that, and how many more there are. `None` when not
+/// even one fits.
+fn names(tree: &Tree, ids: &[u32], width: usize, room: usize) -> Option<Vec<Line<'static>>> {
+    let more = |shown: usize| usize::from(ids.len() > shown);
+    let whole = (1..=ids.len().min(3)).rev().find(|&n| 2 * n + more(n) <= room);
+    if whole.is_none() && 1 + more(1) > room {
+        return None;
+    }
+    let shown = whole.unwrap_or(1);
+    let mut lines = Vec::new();
+    for &i in ids.iter().take(shown) {
         let (name, signs) = entry_name(tree, i);
-        what.push(Line::from((middle_out(name, width.saturating_sub(cells(&signs))) + &signs).bold()));
+        lines.push(Line::from((middle_out(name, width.saturating_sub(cells(&signs))) + &signs).bold()));
         let parent = tree.node(i).parent;
-        if parent != NONE {
-            what.push(Line::from(end_of(harmless(&tree.path_of(parent).display().to_string()), width)).dim());
+        if parent != NONE && whole.is_some() {
+            lines.push(Line::from(end_of(harmless(&tree.path_of(parent).display().to_string()), width)).dim());
         }
     }
-    if q.ids.len() > 3 {
-        what.push(format!("… {} {}", t("und weitere:", "and more:"), count(q.ids.len() as u64 - 3)).into());
+    if ids.len() > shown {
+        lines.push(format!("… {} {}", t("und weitere:", "and more:"), count((ids.len() - shown) as u64)).into());
     }
+    Some(lines)
+}
+
+/// Says whether all that must be known before a yes is on the screen.
+fn question(f: &mut Frame, all: Rect, tree: &Tree, q: &Question) -> bool {
+    let (for_good, width) = (q.way == Way::ForGood, box_width(all));
     let mut text: Vec<Line> = Vec::new();
     let mut say = |s: String, style: Style| text.extend(wrapped(&s, width).into_iter().map(|l| Line::styled(l, style)));
     let (warn, bad) = (Style::new().yellow(), Style::new().red());
@@ -561,7 +574,6 @@ fn question(f: &mut Frame, all: Rect, tree: &Tree, q: &Question) {
     } else {
         say(t("Umschalt+Entf löscht endgültig.", "Shift+Del deletes for good.").into(), Style::new().dim());
     }
-    text.push(Line::default());
     let yes = if for_good { t("j", "y") } else { "Enter" };
     text.push(vec![yes.cyan(), t(" ja   ", " yes   ").into(), "Esc".cyan(), t(" nein", " no").into()].into());
     let title = if for_good {
@@ -569,10 +581,24 @@ fn question(f: &mut Frame, all: Rect, tree: &Tree, q: &Question) {
     } else {
         t("In den Papierkorb?", "Into the recycle bin?")
     };
-    // in a low window the names give way, never the warnings or the answer
-    what.truncate((all.height as usize).saturating_sub(text.len() + 2));
+    let room = (all.height as usize).saturating_sub(text.len() + 2);
+    let fits = text.iter().all(|l| l.width() <= width) && cells(title) <= width;
+    let Some(mut what) = names(tree, &q.ids, width, room).filter(|_| fits) else {
+        let small = t(
+            "Das Terminal ist zu klein für die Löschfrage. Bitte vergrößern. Esc bricht ab.",
+            "The terminal is too small to ask about deleting. Please make it larger. Esc cancels.",
+        );
+        f.render_widget(Clear, all);
+        let lines: Vec<Line> = wrapped(small, all.width as usize).into_iter().map(|l| l.red().bold().into()).collect();
+        f.render_widget(Paragraph::new(lines), all);
+        return false;
+    };
+    if what.len() < room {
+        text.insert(text.len() - 1, Line::default());
+    }
     what.extend(text);
     in_front(f, all, title, Color::Red, what);
+    true
 }
 
 #[cfg(test)]

@@ -45,6 +45,8 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 - **Hinspringen:** `view.go_to(pfad)` zeigt einen Ordner oder eine Datei. Was erst nach dem Einlesen entstanden ist, findet die Ansicht, ohne alles neu zu lesen.
 - **Zeichen:** `view.session.set_marks(…)` hängt an Ordner, was dort zum Beispiel gefahrlos weg kann. Zugeklappte Ordner darüber zeigen die Summe schwach an.
 - **`session.offers`** schaltet dazu, was nicht jedes Programm kann: Eigenschaften und den Neustart mit Adminrechten.
+- **Rückgängig:** Mit `session.restore` (siehe [`space`](../space/README.md)) gibt es einen Knopf und Strg+Z, um das zuletzt in den Papierkorb Gelegte zurückzuholen.
+- **Duplikate** sucht die Ansicht überall oder nur im gewählten Ordner. Markieren lassen sich alle bis auf die neueste oder die älteste, oder die in einem bestimmten Ordner.
 - **Menüs des Programms:** `view.edit(ui)` und `view.options(ui)` zeichnen dort, was sich mit der Auswahl tun lässt, und die Schalter der Ansicht. `settings` lässt sich mit serde speichern.
 - **Tempo:** Gezeichnet werden nur die sichtbaren Zeilen. Suche und Karte entstehen in eigenen Threads.
 
@@ -56,6 +58,7 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 | rechts, links | Ordner auf- und zuklappen |
 | Entf, Umschalt+Entf | in den Papierkorb, endgültig löschen |
 | Eingabetaste | Ordner aufklappen, Datei im Ordner zeigen |
+| Strg+Z | zurückholen, was zuletzt in den Papierkorb ging |
 | Strg+C, Strg+F, F5 | Pfad kopieren, suchen, neu einlesen |
 | Rücktaste | auf der Karte eine Ebene höher |
 | Menütaste, Umschalt+F10 | Menü zur Zeile: zum Fund, vergrößern, im Ordnerbaum zeigen, Ordner neu einlesen |

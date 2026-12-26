@@ -44,6 +44,8 @@ pub struct View {
     pub session: Session,
     /// Smaller files are left out of the search for duplicates.
     pub dup_least: u64,
+    /// The program has a page with all keys of its own: `?` is left to it.
+    pub own_help: bool,
     begun: bool,
     /// The folder that is shown.
     dir: u32,
@@ -65,6 +67,8 @@ pub struct View {
     group_of: Vec<usize>,
     /// The duplicates to be deleted together.
     marked: HashSet<u32>,
+    /// All of the question was on the screen. Before that nobody can have said yes to it.
+    seen: bool,
     actions: Vec<Action>,
 }
 
@@ -92,6 +96,7 @@ impl View {
         View {
             session: Session::new(stays, wake),
             dup_least: 1 << 20,
+            own_help: false,
             begun: false,
             dir: 0,
             show: Show::default(),
@@ -106,6 +111,7 @@ impl View {
             message: None,
             group_of: Vec::new(),
             marked: HashSet::new(),
+            seen: false,
             actions: Vec::new(),
         }
     }
@@ -165,7 +171,12 @@ impl View {
                 News::Failed(title, why) => self.tell(title, vec![(Kind::Why, why)]),
                 News::Found(id) => self.reveal(id),
                 News::Asked => self.asked(),
-                News::Deleted(report) => self.deleted(report),
+                News::Deleted(report) => {
+                    self.told(report, t("Nicht alles ließ sich löschen", "Not everything could be deleted"));
+                }
+                News::Restored(_, report) => {
+                    self.told(report, t("Nicht alles ließ sich zurückholen", "Not everything could be brought back"));
+                }
             }
         }
     }
@@ -181,6 +192,7 @@ impl View {
     }
 
     fn asked(&mut self) {
+        self.seen = false;
         let Some(q) = self.session.question().filter(|q| q.ids.is_empty()) else { return };
         let Some(tree) = self.session.tree() else { return };
         let lines = reasons(q.stays.iter().map(|(id, why)| (&**why, tree.path_of(*id))));
@@ -188,11 +200,11 @@ impl View {
         self.tell(t("Bleibt besser stehen", "Better left alone"), lines);
     }
 
-    fn deleted(&mut self, report: space::Report) {
+    fn told(&mut self, report: space::Report, title: &str) {
         self.note = report.done;
         if !report.problems.is_empty() {
             let lines = reasons(report.problems.iter().map(|(why, path)| (&**why, path.clone())));
-            self.tell(t("Nicht alles ließ sich löschen", "Not everything could be deleted"), lines);
+            self.tell(title, lines);
         }
     }
 
@@ -303,7 +315,11 @@ impl View {
         if let Some(q) = self.session.question() {
             // what cannot be undone wants more than the key that opens folders
             let yes = matches!(k.code, KeyCode::Char('j' | 'y')) || k.code == KeyCode::Enter && q.way == Way::Bin;
-            self.actions.extend(self.session.answer(yes));
+            // it is still there once the terminal is larger
+            if self.seen || !yes {
+                self.seen = false;
+                self.actions.extend(self.session.answer(yes));
+            }
             return true;
         }
         if self.session.reading().is_some() {
@@ -360,7 +376,7 @@ impl View {
                 self.actions.extend(mark.map(|m| Action::Mark(m.id)));
             }
             KeyCode::Char('r') | KeyCode::F(5) => self.read_again(),
-            KeyCode::Char('?') => self.tell(t("Tasten", "Keys"), help()),
+            KeyCode::Char('?') if !self.own_help => self.tell(t("Tasten", "Keys"), help()),
             _ => return false,
         }
         true
@@ -420,10 +436,17 @@ impl View {
     }
 
     fn read_again(&mut self) {
-        match self.session.tree() {
-            // duplicates lie in all folders
-            Some(tree) => self.session.read_again(if self.show == Show::Folders { self.dir } else { tree.root }),
-            None => self.session.load_drives(),
+        let Some(root) = self.session.tree().map(|t| t.root) else { return self.session.load_drives() };
+        // duplicates lie in all folders
+        let dir = if self.show == Show::Folders { self.dir } else { root };
+        self.session.read_again(dir);
+        if dir != root && (self.session.groups().is_some() || self.session.comparing().is_some()) {
+            // seen once that is done
+            self.note = t(
+                "Neue Duplikate hier findet erst eine neue Suche: u, dann r.",
+                "New duplicates in here take a new search: u, then r.",
+            )
+            .into();
         }
     }
 

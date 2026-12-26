@@ -115,6 +115,13 @@ pub struct Tree {
     pub real: Option<PathBuf>,
 }
 
+/// What it takes to put deleted entries back into the tree. Holds only for the tree it comes from.
+#[derive(Debug, Default)]
+pub(crate) struct Taken {
+    /// Each entry with where the list of its folder began: it lies elsewhere once the folder was read again.
+    places: Vec<(u32, u32)>,
+}
+
 /// More than 4 billion entries, or as many bytes in their names.
 #[derive(Debug)]
 pub(crate) struct TooMany;
@@ -257,6 +264,16 @@ impl Tree {
     #[allow(clippy::len_without_is_empty)] // there is always a root
     pub fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// A folder with contents of its own. What a junction leads to is counted where it lies.
+    pub fn can_go_in(&self, id: u32) -> bool {
+        self.node(id).is_dir() && !self.node(id).is(JUNCTION)
+    }
+
+    /// How many folders the system did not let us look into.
+    pub fn denied(&self) -> usize {
+        self.nodes.par_iter().filter(|n| n.flags & (DENIED | GONE) == DENIED).count()
     }
 
     /// The entries of a folder, the largest first.
@@ -406,11 +423,84 @@ impl Tree {
         self.tidy_lists(touched);
     }
 
+    /// To be asked before `remove`, for `bring_back`.
+    pub(crate) fn taken(&self, ids: &[u32]) -> Taken {
+        let places = ids.iter().filter(|&&i| i != self.root).map(|&i| (i, self.node(self.node(i).parent).kids));
+        Taken { places: places.collect() }
+    }
+
+    /// Puts entries back that `remove` took out, after they were restored. Returns the folders that were read again in the
+    /// meantime: they have new lists without a place for the entries, and must be read once more.
+    pub(crate) fn bring_back(&mut self, taken: &Taken, ids: &HashSet<u32>) -> Vec<u32> {
+        let (mut touched, mut again, mut shared) = (HashSet::new(), HashSet::new(), Vec::new());
+        for &(id, place) in taken.places.iter().filter(|p| ids.contains(&p.0)) {
+            let folder = self.node(id).parent;
+            if self.node(folder).is(GONE) || self.node(folder).kids != place {
+                again.extend(self.up(id).find(|&a| !self.node(a).is(GONE)));
+                continue;
+            }
+            self.each_below(id, &mut |i, n, exts| {
+                if n.is(GONE) && n.ext != NONE {
+                    let e = &mut exts[n.ext as usize];
+                    (e.size, e.alloc) = (e.size.saturating_add(n.size), e.alloc.saturating_add(n.alloc));
+                    e.files += 1;
+                }
+                n.flags &= !GONE;
+                shared.extend(n.is(SHARED).then_some(i));
+            });
+            // the list became shorter when the entry went, so there is room behind it
+            let list = &mut self.nodes[folder as usize];
+            self.kids[(list.kids + list.kid_count) as usize] = id;
+            list.kid_count += 1;
+            let n = *self.node(id);
+            for a in self.above(id) {
+                let p = &mut self.nodes[a as usize];
+                (p.size, p.alloc) = (p.size.saturating_add(n.size), p.alloc.saturating_add(n.alloc));
+                p.files += n.files + !n.is_dir() as u32;
+                p.dirs += n.dirs + n.is_dir() as u32;
+                touched.insert(a);
+            }
+        }
+        for id in shared {
+            self.count_at_one_name(id, &mut touched);
+        }
+        self.tidy_lists(touched);
+        again.into_iter().collect()
+    }
+
+    /// Of a file that came back one name counts, and no other one: this one if it did before, as then the space went on
+    /// to another name when it was deleted.
+    fn count_at_one_name(&mut self, id: u32, touched: &mut HashSet<u32>) {
+        let others: Vec<u32> = self.other_names(id).collect();
+        let counts = others.iter().copied().find(|&i| !self.node(i).is(LINK));
+        let (at, more, alloc) = match (self.node(id).is(LINK), counts) {
+            (false, Some(heir)) => (heir, false, self.node(heir).alloc),
+            // the name that counted did not come back
+            (true, None) => {
+                let ring = std::iter::successors(Some(self.node(id).kids), |&i| Some(self.node(i).kids));
+                let alloc = ring.take_while(|&i| i != id).map(|i| self.node(i).alloc).max();
+                (id, true, alloc.unwrap_or(0))
+            }
+            _ => return,
+        };
+        let change = |n: &mut u64| *n = if more { n.saturating_add(alloc) } else { n.saturating_sub(alloc) };
+        let n = &mut self.nodes[at as usize];
+        n.flags = if more { n.flags & !LINK } else { n.flags | LINK };
+        change(&mut n.alloc);
+        if let Some(e) = self.exts.get_mut(n.ext as usize) {
+            change(&mut e.alloc);
+        }
+        for a in self.above(at) {
+            change(&mut self.nodes[a as usize].alloc);
+            touched.insert(a);
+        }
+    }
+
     /// Leaves out what is gone from the lists of these folders and puts the largest first again.
     fn tidy_lists(&mut self, folders: impl IntoIterator<Item = u32>) {
         for f in folders {
             let mut list: Vec<u32> = self.kids(f).iter().copied().filter(|&k| !self.node(k).is(GONE)).collect();
-            list.sort_by_key(|&k| std::cmp::Reverse((self.node(k).alloc, self.node(k).size)));
+            list.sort_unstable_by_key(|&k| (std::cmp::Reverse((self.node(k).alloc, self.node(k).size)), k));
             let n = &mut self.nodes[f as usize];
             n.kid_count = list.len() as u32;
             self.kids[n.kids as usize..][..list.len()].copy_from_slice(&list);
@@ -418,7 +508,7 @@ impl Tree {
     }
 
     /// Puts a fresh scan of folder `id` in the place of what was in it. False when that is too much for one tree, which
-    /// then stays as it was.
+    /// then stays as it was. So does a junction: what it leads to belongs elsewhere and may be counted there already.
     ///
     /// A file with one name in this folder and another outside counts in both from then on: which files outside it is
     /// one with, only reading everything tells.
@@ -430,6 +520,9 @@ impl Tree {
             return false;
         }
         let old = *self.node(id);
+        if old.is(JUNCTION) {
+            return true;
+        }
         for k in self.kids(id).to_vec() {
             self.each_below(k, &mut |_, n, exts| drop_node(n, exts));
         }
@@ -776,6 +869,85 @@ pub(crate) mod tests {
         let first = find(&outer, "a/sub/a");
         outer.remove(&[first]);
         assert_eq!((sums(&outer, 0).0, outer.node(find(&outer, "a/sub/eins.bin")).alloc), (130, 100));
+    }
+
+    #[test]
+    fn what_was_deleted_can_come_back() {
+        let state = |t: &Tree| {
+            let exts: Vec<_> = t.exts.iter().map(|e| (e.size, e.alloc, e.files)).collect();
+            let kids: Vec<_> = [0, 1, 4].iter().map(|&i| t.kids(i).to_vec()).collect();
+            ([0, 1, 4].map(|i| sums(t, i)), exts, kids, t.files().count())
+        };
+        for steps in [&[&[5u32][..]][..], &[&[3, 2]], &[&[5], &[4], &[1]], &[&[2], &[3], &[5]]] {
+            let mut t = sample();
+            let before = state(&t);
+            let mut taken = Vec::new();
+            for ids in steps {
+                taken.push(t.taken(ids));
+                t.remove(ids);
+                assert_ne!(state(&t), before);
+            }
+            for (taken, ids) in taken.iter().zip(steps.iter()).rev() {
+                assert!(t.bring_back(taken, &ids.iter().copied().collect()).is_empty());
+            }
+            assert_eq!(state(&t), before, "{steps:?}");
+        }
+        // only one of two came back, and its folder was read again
+        let mut t = sample();
+        let taken = t.taken(&[3, 2]);
+        t.remove(&[3, 2]);
+        t.bring_back(&taken, &[2].into());
+        assert_eq!((sums(&t, 0), t.kids(1)), ((25, 2, 2), &[4][..]));
+        assert!(t.replace(1, sample()));
+        assert_eq!(t.bring_back(&taken, &[3].into()), [1]);
+        t.remove(&[1]);
+        assert_eq!(t.bring_back(&taken, &[3].into()), [0]);
+    }
+
+    /// The space of a file with several names is counted at the same one as before, and always only once.
+    #[test]
+    fn names_of_one_file_come_back() {
+        let make = || {
+            let mut b = Builder::new(TOP);
+            let dirs = [b.add(0, "a", Kind::Folder, 0), b.add(0, "b", Kind::Folder, 0), 0];
+            let names = dirs.map(|d| b.add(d, "eins.bin", Kind::File(100), 0));
+            join_names(&mut b.part, 0, names.iter().map(|&n| (7, n)).collect());
+            (b.build(), [dirs[0], dirs[1], names[2]])
+        };
+        let state = |t: &Tree| {
+            let all: Vec<_> = (0..t.len() as u32).map(|i| (t.node(i).alloc, t.node(i).flags)).collect();
+            (all, t.exts[0].alloc, t.exts[0].files, t.kids(0).to_vec())
+        };
+        for order in [&[&[0usize][..], &[1], &[2]][..], &[&[2], &[1], &[0]], &[&[2, 0], &[1]], &[&[0, 1, 2]]] {
+            let (mut t, ids) = make();
+            let before = state(&t);
+            let mut taken = Vec::new();
+            for step in order {
+                let step: Vec<u32> = step.iter().map(|&i| ids[i]).collect();
+                taken.push((t.taken(&step), step.iter().copied().collect::<HashSet<u32>>()));
+                t.remove(&step);
+            }
+            for (taken, ids) in taken.iter().rev() {
+                t.bring_back(taken, ids);
+                assert_eq!((sums(&t, 0).0, t.exts[0].alloc), (100, 100), "{order:?}");
+            }
+            assert_eq!(state(&t), before, "{order:?}");
+        }
+        // the one that counted is not in the recycle bin any more
+        let (mut t, ids) = make();
+        let taken = t.taken(&ids);
+        t.remove(&ids);
+        t.bring_back(&taken, &[ids[0], ids[1]].into());
+        assert_eq!((sums(&t, 0), t.exts[0].alloc), ((100, 2, 2), 100));
+    }
+
+    #[test]
+    fn what_a_junction_leads_to_is_not_read_into_it() {
+        let mut b = Builder::new(TOP);
+        let link = b.add(0, "Verweis", Kind::Folder, 0);
+        b.flag(link, JUNCTION);
+        let mut t = b.build();
+        assert!(t.replace(link, sample()) && t.kids(link).is_empty() && !t.can_go_in(link) && t.can_go_in(0));
     }
 
     /// In whatever order the threads found them.
