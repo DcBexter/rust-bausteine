@@ -42,10 +42,14 @@ impl Local<'_> {
             self.denied.push(e.within());
             return Go::Over;
         }
+        // its folder tells names and nothing more
+        if e.denied {
+            self.denied.push(e.within());
+        }
         let at = self.part.nodes.len() as u32;
         let mut n =
             Node { parent: e.within(), mtime: e.modified.clamp(0, u32::MAX.into()) as u32, ..Default::default() };
-        for (is, flag) in [(e.hidden(), HIDDEN), (e.is_link, JUNCTION), (e.is_cloud, CLOUD), (e.denied, DENIED)] {
+        for (is, flag) in [(e.hidden(), HIDDEN), (e.is_link, JUNCTION), (e.is_cloud, CLOUD)] {
             n.flags |= if is { flag } else { 0 };
         }
         let mut go = Go::Into;
