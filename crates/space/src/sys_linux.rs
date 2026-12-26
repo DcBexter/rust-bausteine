@@ -186,6 +186,11 @@ pub fn is_drive(path: &Path) -> bool {
     path == Path::new("/") || ROOTS.lock().unwrap_or_else(PoisonError::into_inner).contains(path)
 }
 
+/// Here a name may hold any sign, so a path means what it says.
+pub fn plain(path: &str) -> PathBuf {
+    path.into()
+}
+
 /// A path as a person or another program gives it, the way the rest wants it: whole and without links, so that what must
 /// not be deleted is recognized.
 pub fn tidy(path: &str) -> PathBuf {

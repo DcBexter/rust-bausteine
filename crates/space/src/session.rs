@@ -408,7 +408,7 @@ impl Session {
             return self.found(found, took);
         }
         // what was read first may be a link by now, and what must stay is only recognized without links
-        let path = path.to_str().map_or_else(|| path.into(), scan::tidy);
+        let path = path.to_str().map_or_else(|| path.into(), scan::plain);
         self.job = Some((scan::start(path, true, self.waker()), None));
     }
 

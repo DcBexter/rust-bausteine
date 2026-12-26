@@ -25,7 +25,7 @@ for action in view.show(ui) {
         Action::Reveal(path) => show_in_file_manager(&path),
         Action::Copy(text) => ui.ctx().copy_text(text),
         Action::Mark(id) => go_to_what_was_found(id),
-        Action::PickFolder => if let Some(folder) = ask_for_folder() { view.session.read(&folder) },
+        Action::PickFolder => if let Some(folder) = ask_for_folder() { view.read(&folder) },
         Action::StopDelete => stop(),
         Action::Save => save(&view.settings),
         _ => {}

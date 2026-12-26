@@ -863,7 +863,7 @@ impl View {
 
     fn one(&mut self, a: Do) {
         match a {
-            Do::Read(path) => self.read(path),
+            Do::Read(path) => self.read(&path),
             Do::ReadAgain(id) => {
                 self.note.clear();
                 self.session.read_again(id);
@@ -903,13 +903,16 @@ impl View {
         }
     }
 
-    /// A drive that wants administrator rights is for the program first, if it can ask for them.
-    fn read(&mut self, path: PathBuf) {
-        let wants = self.session.offers.elevate_first && !space::scan::is_admin();
-        if wants && self.session.drives.iter().any(|d| d.path == path && d.wants_admin()) {
-            return self.actions.push(Action::Elevate(path));
+    /// Reads a drive or folder, as after a click on it: with [`space::Offers::elevate_first`] a drive that needs administrator
+    /// rights becomes [`Action::Elevate`].
+    pub fn read(&mut self, path: &Path) {
+        let plain = path.to_str().map_or_else(|| path.into(), space::scan::plain);
+        let mut drives = self.session.drives.iter();
+        let drive = drives.find(|d| [path, &plain].contains(&&*d.path) && d.wants_admin());
+        match drive.filter(|_| self.session.offers.elevate_first && !space::scan::is_admin()) {
+            Some(drive) => self.actions.push(Action::Elevate(drive.path.clone())),
+            None => self.session.read(path),
         }
-        self.session.read(&path);
     }
 
     fn copy_path(&mut self) {

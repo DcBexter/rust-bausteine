@@ -43,16 +43,29 @@ pub fn is_drive(path: &Path) -> bool {
     letter(path).is_some() && path.components().skip(1).all(|c| c == Component::RootDir)
 }
 
-/// A path as a person or another program gives it, the way the rest wants it: whole, without links and short names
-/// (`C:\PROGRA~1`), so that what must not be deleted is recognized.
-pub fn tidy(path: &str) -> PathBuf {
+/// What was meant by a path as a person or another program gives it (`c:/`, or `C:"` for `"C:\"`), without asking a drive.
+/// Whole, as the program may start again with it from another folder.
+pub fn plain(path: &str) -> PathBuf {
     let path = path.trim().trim_matches('"').replace('/', "\\");
     if let Some(letter) = letter(Path::new(&path)).filter(|_| is_drive(Path::new(&path))) {
         return format!("{letter}:\\").into();
     }
+    std::path::absolute(&path).unwrap_or_else(|_| path.into())
+}
+
+/// The same the way the rest wants it: whole, without links and short names (`C:\PROGRA~1`), so that what must not be deleted
+/// is recognized.
+pub fn tidy(path: &str) -> PathBuf {
+    let path = plain(path);
+    if is_drive(&path) {
+        return path;
+    }
     let full = std::fs::canonicalize(&path).ok().and_then(|p| p.to_str()?.strip_prefix(r"\\?\").map(PathBuf::from));
     // what lies on the network keeps its letter
-    full.filter(|p| letter(p).is_some()).unwrap_or_else(|| path.trim_end_matches('\\').into())
+    full.filter(|p| letter(p).is_some()).unwrap_or_else(|| {
+        let text = path.to_str().map(|p| p.trim_end_matches('\\').into());
+        text.unwrap_or(path)
+    })
 }
 
 /// The path as Windows takes it without its limit of 260 characters.
@@ -304,6 +317,9 @@ mod tests {
         let drive = |path: &str| is_drive(Path::new(path));
         assert!(drive("C:\\") && drive("d:") && !drive("C:\\Windows") && !drive("\\\\a") && !drive(""));
         assert_eq!([tidy("c:"), tidy(" \"D:/a b/\" "), tidy("d:\\")], ["C:\\", "D:\\a b", "D:\\"].map(PathBuf::from));
+        assert_eq!(["q:", "q:/", "Q:\"", " \"Q:\\\" "].map(plain), [r"Q:\"; 4].map(PathBuf::from));
+        // with more rights the program starts in another folder
+        assert_eq!(plain("gibt es nicht"), std::env::current_dir().unwrap().join("gibt es nicht"));
         let windows = std::env::var("SystemRoot").unwrap();
         assert!(tidy(&format!(r"{windows}\System32\..")).to_str().unwrap().eq_ignore_ascii_case(&windows));
         for path in [windows + r"\System32\..", r"\\nas\daten\".into(), r"C:\gibt es nicht\".into()] {
