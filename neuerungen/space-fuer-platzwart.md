@@ -20,4 +20,4 @@
 
 - `space`: `scan::plain`, `long_path`, `mounts`; `Session::restore`, `undo`, `find_dups_in`, `sort_dups`, `known`, `going`, `denied`; `dups::start_in`, `Which`, `spare`, `spare_folders`. Neu ist die Meldung `News::Restored`.
 - `space-window`: Rückgängig mit Knopf und Strg+Z, sobald `session.restore` gesetzt ist. `View::read` liest wie nach einem Klick.
-- `space-terminal`: `View::own_help` überlässt `?` dem Programm.
+- `space-terminal`: `View::own_help` überlässt `?` dem Programm, `keys()` nennt alle Tasten.

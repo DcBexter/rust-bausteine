@@ -44,7 +44,7 @@ pub struct View {
     pub session: Session,
     /// Smaller files are left out of the search for duplicates.
     pub dup_least: u64,
-    /// The program has a page with all keys of its own: `?` is left to it.
+    /// The program has a page of its own that shows all [`keys`]: `?` is left to it.
     pub own_help: bool,
     begun: bool,
     /// The folder that is shown.
@@ -376,7 +376,10 @@ impl View {
                 self.actions.extend(mark.map(|m| Action::Mark(m.id)));
             }
             KeyCode::Char('r') | KeyCode::F(5) => self.read_again(),
-            KeyCode::Char('?') if !self.own_help => self.tell(t("Tasten", "Keys"), help()),
+            KeyCode::Char('?') if !self.own_help => {
+                let lines = keys().into_iter().map(|(key, what)| (Kind::Plain, format!("{key:<11}{what}")));
+                self.tell(t("Tasten", "Keys"), lines.collect());
+            }
             _ => return false,
         }
         true
@@ -488,8 +491,9 @@ fn reasons<'a>(all: impl Iterator<Item = (&'a str, PathBuf)>) -> Vec<(Kind, Stri
     lines.collect()
 }
 
-fn help() -> Vec<(Kind, String)> {
-    let keys = [
+/// All keys of the view and what they do, for a program with a page of its own for them, see [`View::own_help`].
+pub fn keys() -> [(&'static str, &'static str); 15] {
+    [
         ("↑ ↓ ← →", t("bewegen, Ordner öffnen und zurück", "move, open folders and go back")),
         ("Enter Esc", t("dasselbe, Esc auch zu den Laufwerken", "the same, Esc also to the drives")),
         ("/", t("Dateien suchen, auch mit * und ?", "search files, also with * and ?")),
@@ -505,8 +509,7 @@ fn help() -> Vec<(Kind, String)> {
         ("m", t("zum Fund des Programms", "to what the program found")),
         ("r, F5", t("neu einlesen", "read again")),
         ("g", t("Ordner angeben, bei den Laufwerken", "name a folder, at the drives")),
-    ];
-    keys.map(|(key, what)| (Kind::Plain, format!("{key:<11}{what}"))).into()
+    ]
 }
 
 /// Where an entry lies, seen from the root.
