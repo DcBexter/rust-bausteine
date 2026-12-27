@@ -55,4 +55,6 @@ Jeder Baustein bringt seine Abstände selbst mit, egal was in der Umgebung einge
 - **Farben** kommen aus `pal(ui)`. Rot, Gelb und Grün nur für Fehler, Warnung und Erfolg, Rot auch für endgültiges Löschen, immer mit Symbol oder Text.
 - **Menüband oder Werkzeugleiste:** `BandButton` nimmt, wer wenige Handlungen mit Text zeigt, `icon_button`, wer viele bekannte hat. Zwischen Gruppen steht `ui.separator()`. Symbole haben die Akzentfarbe, nur was endgültig verloren geht, ist rot.
 - **Fett** nur für Überschriften und für das Stichwort am Anfang eines Punkts: `ui.heading` oder `bold`.
+- **Listen mit Spalten lassen sich sortieren:** Ein Klick auf den Spaltenkopf sortiert danach, ein zweiter dreht die Reihenfolge um. Namen beginnen bei A, Zahlen und Daten beim größten und neuesten. Ein Pfeil im Kopf zeigt die Richtung. Das geht auch mit der Tastatur, und der Bildschirmleser nennt es. Ausgewählt bleibt, was ausgewählt war. Vorbild ist `Table` in `crates/space-window/src/parts.rs`.
+- **Nicht sortieren** lässt sich, was eine eigene Reihenfolge hat, etwa Schritte oder Positionen einer Rechnung, und was immer auf einen Blick zu sehen ist.
 - **Ausnahmen** sind Bildinhalte, Diagrammfarben und Raster wie Miniaturen. Sie bekommen `// look: Grund`.
