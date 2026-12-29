@@ -51,9 +51,6 @@ jobs:
     needs: [version, release]
     permissions:
       contents: write
-      pull-requests: write
     uses: ./.github/workflows/rust-aufraeumen.yml
     with:
       tag: ${{ needs.version.outputs.tag }}
-    secrets:
-      app-key: ${{ secrets.ABLAUF_APP_KEY }}

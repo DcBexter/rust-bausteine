@@ -10,6 +10,7 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
 | [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups, auch für Updates aus dem Programm heraus. `packaging/windows.iss` im Programm bindet ihn ein. [`test_setup.ps1`](test_setup.ps1) spielt Updates durch. |
 | [`rust-aufraeumen.yml`](../.github/workflows/rust-aufraeumen.yml) | Nimmt nach dem Release die Texte aus `neuerungen` in `NEUERUNGEN.md` auf |
+| [`neuerungen.yml`](../.github/workflows/neuerungen.yml) | Mergt diese Texte alle 15 Minuten in allen Repos mit der GitHub-App, siehe [unten](#neuerungen-nach-dem-release) |
 | [`ablauf/sonar.ps1`](sonar.ps1) | Prüft den Code mit SonarQube auf dem eigenen Rechner, siehe [unten](#sonarqube) |
 | [`audit.yml`](../.github/workflows/audit.yml) | Prüft jede Woche die `Cargo.lock` aller öffentlichen Repos auf bekannte Schwachstellen. Neue Repos sind von selbst dabei, einzutragen ist nichts. |
 | [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
@@ -80,17 +81,22 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
      needs: [version, release]
      permissions:
        contents: write
-       pull-requests: write
      uses: DcBexter/rust-bausteine/.github/workflows/rust-aufraeumen.yml@<Commit> # vX.Y.Z
      with:
        tag: ${{ needs.version.outputs.tag }}
-     secrets:
-       app-key: ${{ secrets.ABLAUF_APP_KEY }}
    ```
 
-4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, übernimmt die GitHub-App „Rusty-Release-Ablauf“ den PR mit den Neuerungen: Sie legt ihn an und mergt ihn, sobald die Pflichtprüfungen grün sind. Dafür wird sie im Repo installiert, und ihr Schlüssel liegt dort als Secret `ABLAUF_APP_KEY`.
+4. Einstellungen des Repos auf GitHub: Beim Squash gilt der Titel des PRs. Ist `main` geschützt, braucht die GitHub-App „Rusty-Release-Ablauf“ [Zugriff auf das Repo](https://github.com/settings/installations). Ein Secret braucht es nicht.
 
-   Ohne das Secret darf Actions PRs anlegen. Nach dem Release gibt dann ein Mensch die Prüfungen dieses PRs frei und mergt ihn, der Link steht am Lauf. Verlangt `main` auch Prüfungen, die nur ein PR auslöst (etwa „CodeQL“), bekommt `aufraeumen` dazu `pruefungen: ''`. Dann entsteht nur der Branch `neuerungen-<Tag>`, und ein Mensch legt den PR mit dem Befehl an, der am Lauf steht.
+### Neuerungen nach dem Release
+
+Ist `main` geschützt, schiebt das Release den Branch `neuerungen-<Tag>` hoch und wartet. [`neuerungen.yml`](../.github/workflows/neuerungen.yml) sieht hier alle 15 Minuten in allen öffentlichen Repos nach, in denen die App installiert ist, legt den PR an und mergt ihn, sobald die Pflichtprüfungen grün sind. Es fasst nur den Branch der neuesten Version an und nur, wenn darin nichts als `NEUERUNGEN.md` und die Texte aus `neuerungen` geändert sind. Sofort geht es mit:
+
+```
+gh workflow run neuerungen.yml -R DcBexter/rust-bausteine
+```
+
+**Schlüssel erneuern:** In der App unter „Private keys“ einen neuen erzeugen und den Inhalt der Datei [hier als Secret](https://github.com/DcBexter/rust-bausteine/settings/secrets/actions) `ABLAUF_APP_KEY` eintragen. Dann `neuerungen.yml` von Hand starten. Ist der Lauf grün, den alten Schlüssel in der App löschen.
 
 ## Herkunft der Dateien nachweisen
 

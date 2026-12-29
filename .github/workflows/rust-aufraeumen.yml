@@ -1,11 +1,7 @@
 # Nimmt nach dem Release die Texte aus „neuerungen“ in NEUERUNGEN.md auf und löscht ihre Dateien.
-# Ist main nicht geschützt, geht das direkt. Sonst über einen PR.
-# Mit dem Schlüssel der GitHub-App (Secret app-key) mergt der Ablauf ihn selbst, sobald die Pflichtprüfungen grün sind.
-# Ohne ihn gibt ein Mensch den PR frei und mergt. Dafür in den Einstellungen des Repos unter Actions: „Allow GitHub Actions
-# to create and approve pull requests“.
-# GitHub hält die Prüfungen eines PRs von GITHUB_TOKEN an, bis ein Mensch sie freigibt. Von Hand gestartete (workflow_dispatch) zählen
-# für die Regeln von main nicht. Der Lauf endet deshalb grün und nennt, was noch zu tun ist.
-# Mit pruefungen: '' entsteht nur der Branch, den PR legt ein Mensch an.
+# Ist main nicht geschützt, geht das direkt. Sonst kommt der Branch „neuerungen-<Tag>“ hoch, und neuerungen.yml in
+# rust-bausteine macht daraus als GitHub-App einen PR und mergt ihn. Das Programm braucht dafür keinen Schlüssel, die App muss
+# nur in seinem Repo installiert sein.
 name: Rust-Aufräumen
 
 on:
@@ -16,16 +12,16 @@ on:
         type: string
         required: true
       pruefungen:
-        description: Leer, wenn main auch Prüfungen verlangt, die nur der PR eines Menschen auslöst, etwa „CodeQL“. Dann legt ein Mensch den PR an. Sonst ist der Wert egal.
+        description: Ohne Wirkung, bleibt für ältere Aufrufe
         type: string
-        default: ci.yml
+        default: ''
       app:
-        description: Client-ID der GitHub-App, zu der app-key gehört
+        description: Ohne Wirkung, bleibt für ältere Aufrufe
         type: string
-        default: Iv23li68l76ueZdFWM96 # Rusty-Release-Ablauf
+        default: ''
     secrets:
       app-key:
-        description: Privater Schlüssel der GitHub-App. Sie braucht Contents und Pull requests zum Schreiben, Checks und Commit statuses zum Lesen.
+        description: Ohne Wirkung, bleibt für ältere Aufrufe
         required: false
 
 permissions: {}
@@ -35,12 +31,9 @@ jobs:
     name: Neuerungen zusammenführen
     if: inputs.tag != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 45 # mit der App wartet er auf die Prüfungen
+    timeout-minutes: 60 # wartet auf neuerungen.yml
     permissions:
       contents: write
-      pull-requests: write
-    env:
-      MIT_APP: ${{ secrets.app-key != '' }}
     steps:
       # main statt des Commits vom Release: Inzwischen kann ein weiterer PR gemergt sein
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,34 +51,21 @@ jobs:
         with:
           name: neuerungen
           path: ${{ runner.temp }}
-      # Bei einem PR der App starten die Prüfungen ohne Freigabe
-      - name: Als App anmelden
-        id: app
-        if: env.MIT_APP == 'true'
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ inputs.app }}
-          private-key: ${{ secrets.app-key }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-checks: read
-          permission-statuses: read
       - name: Zusammenführen
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
           MAIN: ${{ github.event.repository.default_branch }}
           TAG: ${{ inputs.tag }}
-          PRUEFUNGEN: ${{ inputs.pruefungen }}
         run: |
           python3 .gemeinsam/ablauf/version.py aufraeumen "${TAG#v}" "$RUNNER_TEMP/neuerungen.md"
-          branch=neuerungen-$TAG titel="chore: Neuerungen von $TAG zusammengeführt"
+          branch=neuerungen-$TAG
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c "$branch"
           git add -A -- NEUERUNGEN.md
           if [ -n "$(git ls-files neuerungen)" ]; then git add -A -- neuerungen; fi
           if git diff --cached --quiet; then echo 'Schon erledigt'; exit; fi
-          git commit -m "$titel"
+          git commit -m "chore: Neuerungen von $TAG zusammengeführt"
           gh auth setup-git # git meldet sich mit GH_TOKEN an, nur in diesem Schritt
           for _ in 1 2 3; do
             if git push origin "HEAD:$MAIN"; then exit; fi
@@ -98,25 +78,12 @@ jobs:
 
           echo "Der direkte Push ging nicht, $MAIN ist geschützt. Also über einen PR"
           git push --force origin "$branch"
-          if [ -z "$PRUEFUNGEN" ] && [ "$MIT_APP" != true ]; then
-            echo "::notice::Die Neuerungen sind im Branch $branch zusammengeführt. Nach main kommen sie mit: gh pr create --head $branch --title '$titel' --body ''"
-            exit
-          fi
-          text='Vom Ablauf nach dem Release angelegt. Unten „Approve workflows to run“ anklicken und mergen, sobald die Prüfungen grün sind.'
-          if [ "$MIT_APP" = true ]; then text='Vom Ablauf nach dem Release angelegt. Er mergt ihn selbst, sobald die Prüfungen grün sind.'; fi
-          if [ -z "$(gh pr list --head "$branch" --json number --jq '.[].number')" ]; then
-            gh pr create --base "$MAIN" --head "$branch" --title "$titel" --body "$text"
-          fi
-          if [ "$MIT_APP" = true ]; then
-            # Ob alles da ist, weiß nur GitHub: Eine Pflichtprüfung, die auf andere wartet, fehlt bis dahin in jeder Liste.
-            # Bis dahin lehnt es ab, die Regeln von main gelten auch für die App
-            for _ in $(seq 120); do
-              sleep 20
-              if meldung=$(gh pr merge "$branch" --squash --delete-branch --match-head-commit "$(git rev-parse HEAD)" --subject "$titel" --body '' 2>&1); then exit; fi
-              rot=$(gh pr checks "$branch" --required --json name,bucket --jq '.[] | select(.bucket == "fail" or .bucket == "cancel") | .name' || true)
-              if [ -n "$rot" ]; then echo "::error::Nicht bestanden: $rot"; exit 1; fi
-            done
-            echo "::error::Nicht gemergt: $meldung"
-            exit 1
-          fi
-          echo "::notice::Das Release ist fertig. Von Hand bleibt: $(gh pr view "$branch" --json url --jq .url) öffnen, 'Approve workflows to run' anklicken und mergen, sobald die Prüfungen grün sind."
+          echo 'Jetzt ist https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml dran, das dauert bis zu einer halben Stunde'
+          # Warten, damit nicht schon das nächste Release läuft und diese Texte dann in NEUERUNGEN.md fehlen
+          for _ in $(seq 100); do
+            sleep 30
+            code=0
+            git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null || code=$?
+            if [ "$code" = 2 ]; then echo "Fertig, $branch ist gemergt und gelöscht"; exit; fi # 2: gibt es nicht mehr
+          done
+          echo "::warning::Das Release ist fertig, aber $branch ist noch nicht gemergt. Ist die App Rusty-Release-Ablauf in diesem Repo installiert (https://github.com/settings/installations)? Was sonst hakt, steht am letzten Lauf von https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml"
