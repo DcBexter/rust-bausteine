@@ -11,6 +11,7 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups, auch für Updates aus dem Programm heraus. `packaging/windows.iss` im Programm bindet ihn ein. [`test_setup.ps1`](test_setup.ps1) spielt Updates durch. |
 | [`rust-aufraeumen.yml`](../.github/workflows/rust-aufraeumen.yml) | Nimmt nach dem Release die Texte aus `neuerungen` in `NEUERUNGEN.md` auf |
 | [`ablauf/sonar.ps1`](sonar.ps1) | Prüft den Code mit SonarQube auf dem eigenen Rechner, siehe [unten](#sonarqube) |
+| [`audit.yml`](../.github/workflows/audit.yml) | Prüft jede Woche die `Cargo.lock` aller öffentlichen Repos auf bekannte Schwachstellen. Neue Repos sind von selbst dabei, einzutragen ist nichts. |
 | [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
 
 Die Skripte holen die Workflows aus demselben Commit, in dem sie selbst stehen. Programme nennen den vollen Commit und dahinter die Version: `uses: DcBexter/rust-bausteine/ablauf/pruefen@<Commit> # v0.2.0`. So findet Renovate die nächste.
