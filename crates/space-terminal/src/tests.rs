@@ -74,8 +74,11 @@ fn a_session() {
     std::fs::write(dir.join("notiz.txt"), vec![1; 9_000]).unwrap();
     std::fs::write(dir.join("bleibt"), vec![1; 5_000]).unwrap();
     let mut v = view();
-    v.go_to(&dir);
-    assert!(picture(&mut v).contains("abbrechen"));
+    // so small a folder may be read before the picture is drawn: nobody asks for the result until then
+    v.session.go_to(&dir);
+    let mut term = Terminal::new(TestBackend::new(110, 20)).unwrap();
+    term.draw(|f| v.paint(f, f.area())).unwrap();
+    assert!(term.backend().to_string().contains("abbrechen"));
     settle(&mut v);
     let p = picture(&mut v);
     assert!(p.contains("▸ bilder") && p.contains("notiz.txt") && p.contains("3 Dateien") && p.contains("1/3"), "{p}");

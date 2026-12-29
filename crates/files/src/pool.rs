@@ -218,8 +218,6 @@ struct Queue<D> {
     absent: usize,
     /// The calling thread has nothing to do. The others leave then, it waits for them.
     waiting: bool,
-    /// A thread gave up. Nobody may wait for it.
-    over: bool,
 }
 
 impl<D> Queue<D> {
@@ -236,6 +234,9 @@ struct Shared<'a, S, D> {
     ready: Condvar,
     /// Mirrors `Queue::hungry`, so a busy thread sees whether to share its items without taking the lock.
     hungry: AtomicUsize,
+    /// A thread gave up. Nobody may wait for it, and nobody goes on with what they hold. Set only while the queue is
+    /// locked, so that who is about to wait does not miss it.
+    over: AtomicBool,
     /// States of helpers that left. The next one goes on with it.
     states: Mutex<Vec<S>>,
     stop: &'a AtomicBool,
@@ -243,19 +244,24 @@ struct Shared<'a, S, D> {
 }
 
 impl<S, D> Shared<'_, S, D> {
+    /// What is left is let go: it was stopped, or a thread gave up.
+    fn ended(&self) -> bool {
+        self.stop.load(Relaxed) || self.over.load(Relaxed)
+    }
+
     /// Moves a batch of items into `local`, which is empty. False when there are none and the thread has to go. The
     /// calling thread, `lead`, waits as long as others may still add some.
     fn refill(&self, local: &mut Vec<D>, holding: &mut bool, lead: bool) -> bool {
         let mut queue = lock(&self.queue);
         queue.busy -= usize::from(std::mem::take(holding));
-        while queue.items.is_empty() && lead && queue.busy > 0 && !queue.over {
+        while queue.items.is_empty() && lead && queue.busy > 0 && !self.over.load(Relaxed) {
             queue.waiting = true;
             self.hungry.store(queue.hungry(), Relaxed);
             queue = wait(&self.ready, queue);
             queue.waiting = false;
             self.hungry.store(queue.hungry(), Relaxed);
         }
-        if queue.items.is_empty() || queue.over || self.stop.load(Relaxed) {
+        if queue.items.is_empty() || self.ended() {
             queue.absent += usize::from(!lead);
             self.hungry.store(queue.hungry(), Relaxed);
             if queue.busy == 0 {
@@ -303,8 +309,8 @@ impl<S, D> Shared<'_, S, D> {
         let _leave = Leave(self);
         let (mut local, mut holding) = (Vec::new(), false);
         loop {
-            // When it was stopped, what is left is let go.
-            let item = if self.stop.load(Relaxed) { None } else { local.pop() };
+            // Asked for each item: a thread with enough of its own may not come to the queue for a long time.
+            let item = if self.ended() { None } else { local.pop() };
             match item {
                 Some(item) => {
                     (self.work)(item, state, &mut local);
@@ -323,7 +329,9 @@ struct Leave<'a, 'b, S, D>(&'a Shared<'b, S, D>);
 impl<S, D> Drop for Leave<'_, '_, S, D> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            lock(&self.0.queue).over = true;
+            let queue = lock(&self.0.queue);
+            self.0.over.store(true, Relaxed);
+            drop(queue);
             self.0.ready.notify_one();
         }
     }
@@ -352,11 +360,12 @@ pub(crate) fn spread<S: Send, D: Send>(
         work(item, &mut state, &mut items);
     }
     let count = items.len() - 1;
-    let queue = Queue { items: items.into(), busy: 0, absent: threads - 1, waiting: false, over: false };
+    let queue = Queue { items: items.into(), busy: 0, absent: threads - 1, waiting: false };
     let shared = Shared {
         queue: Mutex::new(queue),
         ready: Condvar::new(),
         hungry: AtomicUsize::new(0),
+        over: AtomicBool::new(false),
         states: Mutex::default(),
         stop,
         work,
@@ -380,7 +389,7 @@ pub(crate) fn spread<S: Send, D: Send>(
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::mpsc;
+    use std::sync::{Barrier, mpsc};
     use std::thread::{self, ThreadId};
 
     static GO: AtomicBool = AtomicBool::new(false);
@@ -490,6 +499,38 @@ mod tests {
             }
             let state = lock(&POOL.state);
             assert_eq!((state.threads, state.idle, state.calls.len()), (2, 2, 0));
+        });
+    }
+
+    /// Everybody holds items and nobody is hungry, so nobody looks into the queue. A panic ends the work all the same:
+    /// this tree is too large to be finished.
+    #[test]
+    fn a_panic_ends_what_the_others_hold() {
+        static POOL: Pool = Pool::new(2);
+        soon(|| {
+            let here = thread::current().id();
+            let both = Barrier::new(2);
+            let helpers_panic = |_| {
+                if thread::current().id() != here {
+                    both.wait();
+                    resume_unwind(Box::new("expected"));
+                }
+            };
+            let helpers = Mutex::new(HashSet::<ThreadId>::new());
+            let caller_panics = |_| {
+                let id = thread::current().id();
+                if id != here {
+                    lock(&helpers).insert(id);
+                } else if lock(&helpers).len() == 2 {
+                    resume_unwind(Box::new("expected"));
+                }
+            };
+            let cases: [&(dyn Fn(usize) + Sync); 2] = [&helpers_panic, &caller_panics];
+            for each in cases {
+                let result = catch_unwind(AssertUnwindSafe(|| count(&POOL, usize::MAX / 4, each)));
+                assert_eq!(result.unwrap_err().downcast_ref(), Some(&"expected"));
+                assert_eq!(count(&POOL, 64, &|_| ()), 127);
+            }
         });
     }
 
