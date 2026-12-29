@@ -4,13 +4,12 @@
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests", "schedule:monthly", ":semanticCommits"],
   "timezone": "Europe/Berlin",
   "dependencyDashboard": false,
-  "minimumReleaseAge": "7 days",
   "prConcurrentLimit": 2,
   "rebaseWhen": "conflicted",
   "automergeType": "pr",
   "automergeStrategy": "squash",
   "platformAutomerge": false,
-  "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "minimumReleaseAge": null, "semanticCommitType": "fix" },
+  "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "semanticCommitType": "fix" },
   "lockFileMaintenance": { "enabled": true, "automerge": true },
   "packageRules": [
     {
