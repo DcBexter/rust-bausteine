@@ -1,3 +1,15 @@
+## Neu in 0.4.18
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.18
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- `files`: Bricht beim Durchlaufen eines Ordners ein Thread mit einer Panik ab, hören die anderen sofort auf. Bisher arbeiteten sie manchmal erst alles ab, was sie noch hatten, und die Panik kam entsprechend spät an.
+
 ## Neu in 0.4.17
 
 - **Gesperrte Ordner in Linux:** Verrät ein Ordner nur die Namen seiner Dateien, gilt er selbst als nicht lesbar. Bisher zählte jede Datei darin als eigener Ordner.
