@@ -86,4 +86,4 @@ jobs:
             git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null || code=$?
             if [ "$code" = 2 ]; then echo "Fertig, $branch ist gemergt und gelöscht"; exit; fi # 2: gibt es nicht mehr
           done
-          echo "::warning::Das Release ist fertig, aber $branch ist noch nicht gemergt. Ist die App „Rusty-Release-Ablauf“ in diesem Repo installiert (https://github.com/settings/installations)? Was sonst hakt, steht am letzten Lauf von https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml"
+          echo "::warning::Das Release ist fertig, aber $branch ist noch nicht gemergt. Ist die App Rusty-Release-Ablauf in diesem Repo installiert (https://github.com/settings/installations)? Was sonst hakt, steht am letzten Lauf von https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml"
