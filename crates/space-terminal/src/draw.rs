@@ -112,6 +112,11 @@ impl View {
     /// Draws the view into `area`: where one is, a line about it, the list, and at the bottom the keys.
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
         self.collect();
+        self.paint(f, area);
+    }
+
+    /// Draws what is known by now, without asking the other threads for more.
+    pub(crate) fn paint(&mut self, f: &mut Frame, area: Rect) {
         let rows = [Constraint::Length(1), Constraint::Length(2), Constraint::Min(0), Constraint::Length(1)];
         let [head, info, body, foot] = Layout::vertical(rows).areas(area);
         self.high = body.height as usize;
