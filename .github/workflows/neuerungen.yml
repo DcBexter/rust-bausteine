@@ -1,0 +1,45 @@
+# Mergt nach einem Release die gesammelten Neuerungen, in allen öffentlichen Repos, in denen die GitHub-App
+# „Rusty-Release-Ablauf“ installiert ist. So liegt ihr Schlüssel nur hier, als Secret ABLAUF_APP_KEY.
+# Neuen Schlüssel eintragen: https://github.com/DcBexter/rust-bausteine/settings/secrets/actions, danach diesen Ablauf von
+# Hand starten. Er läuft auch, wenn es nichts zu tun gibt, und schlägt fehl, wenn der Schlüssel nicht stimmt.
+# Sofort statt nach spätestens einer Viertelstunde: gh workflow run neuerungen.yml -R DcBexter/rust-bausteine
+name: Neuerungen mergen
+
+on:
+  schedule:
+    - cron: '4-59/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # einer nach dem anderen, ein wartender genügt
+  group: neuerungen
+
+jobs:
+  mergen:
+    name: Neuerungen mergen
+    # nur main, und nicht in Kopien dieses Repos
+    if: github.ref == 'refs/heads/main' && github.repository == 'DcBexter/rust-bausteine'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # mit owner gilt das Token für jedes Repo, in dem die App installiert ist
+      - name: Als App anmelden
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: Iv23li68l76ueZdFWM96 # Rusty-Release-Ablauf
+          private-key: ${{ secrets.ABLAUF_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+          permission-statuses: read
+      - run: python3 ablauf/neuerungen_mergen.py
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
