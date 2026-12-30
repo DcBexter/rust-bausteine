@@ -314,10 +314,7 @@ impl Tree {
     pub fn path_of(&self, id: u32) -> PathBuf {
         let mut path = OsString::from(&self.path);
         for p in self.above(id).into_iter().chain([id]).skip(1) {
-            if !path.as_encoded_bytes().ends_with(MAIN_SEPARATOR_STR.as_bytes()) {
-                path.push(MAIN_SEPARATOR_STR);
-            }
-            path.push(self.os_name(p));
+            add_name(&mut path, self.os_name(p));
         }
         path.into()
     }
@@ -603,6 +600,14 @@ impl Tree {
         self.tidy_lists(self.up(id).collect::<Vec<_>>());
         true
     }
+}
+
+/// As `PathBuf::push`, but `X:` with `a` is `X:\a`, and a name never means another place.
+pub(crate) fn add_name(path: &mut OsString, name: &OsStr) {
+    if !path.as_encoded_bytes().ends_with(MAIN_SEPARATOR_STR.as_bytes()) {
+        path.push(MAIN_SEPARATOR_STR);
+    }
+    path.push(name);
 }
 
 /// The endings in this piece, and for each node which of them it has.

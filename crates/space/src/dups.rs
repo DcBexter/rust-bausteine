@@ -3,11 +3,12 @@
 use crate::background;
 use crate::search::Order;
 use crate::sys::{long_path, spinning};
-use crate::tree::{CLOUD, GONE, JUNCTION, LINK, Tree};
+use crate::tree::{CLOUD, GONE, JUNCTION, LINK, Tree, add_name};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -262,7 +263,38 @@ pub struct Job {
     pub rx: mpsc::Receiver<Vec<Group>>,
 }
 
-type File = (u32, PathBuf);
+/// A file to be compared.
+#[derive(Clone, Copy)]
+struct File {
+    id: u32,
+    /// Place in `Paths::folders`.
+    folder: u32,
+    /// Where its name begins in `Paths::names`.
+    name: u32,
+    name_len: u16,
+}
+
+/// Where the files lie, without the tree: a search takes minutes, and as long as it held the tree, everything that is
+/// deleted meanwhile would have to copy it. A whole path for each file took more memory than the tree.
+#[derive(Default)]
+struct Paths {
+    folders: Vec<OsString>,
+    names: Vec<u8>,
+}
+
+impl Paths {
+    fn of(&self, f: File) -> PathBuf {
+        let mut path = self.folders[f.folder as usize].clone();
+        let name = &self.names[f.name as usize..][..f.name_len as usize];
+        // SAFETY: `same_size` put whole names from `Tree::name_bytes` there, which come from `as_encoded_bytes` in this very
+        // program, and `name` and `name_len` say where one of them lies
+        add_name(&mut path, unsafe { OsStr::from_encoded_bytes_unchecked(name) });
+        path.into()
+    }
+}
+
+/// Files of the same size.
+type Alike = (u64, Vec<File>);
 
 /// Looks at files of `at_least` so many bytes, and calls `wake` when it is over. Has threads of its own: a window sorts and
 /// draws with those all share, and would stand still until the search is over.
@@ -290,10 +322,10 @@ fn start_by(
         let threads = if spinning(&tree.path) { 1 } else { 0 };
         let pool = pool().num_threads(threads).build();
         let work = || {
-            let todo = same_size(&tree, within, at_least);
+            let (todo, paths) = same_size(&tree, within, at_least);
             // deleting in the meantime would have to copy the tree
             drop(tree);
-            find(todo, &progress)
+            find(todo, &paths, &progress)
         };
         match pool {
             Ok(pool) => pool.install(work),
@@ -304,7 +336,7 @@ fn start_by(
     Job { p, rx: background::run(work, wake) }
 }
 
-fn same_size(tree: &Tree, within: u32, at_least: u64) -> Vec<(u64, Vec<File>)> {
+fn same_size(tree: &Tree, within: u32, at_least: u64) -> (Vec<Alike>, Paths) {
     // Further names of the same file take up nothing, a link is not the file it leads to, and what is not all on this
     // computer would have to be downloaded.
     let mut list: Vec<u32> = tree
@@ -320,28 +352,40 @@ fn same_size(tree: &Tree, within: u32, at_least: u64) -> Vec<(u64, Vec<File>)> {
         .collect();
     list.par_sort_unstable_by_key(|&i| (tree.node(i).size, i));
     let same = list.chunk_by(|&a, &b| tree.node(a).size == tree.node(b).size).filter(|g| g.len() > 1);
-    same.map(|g| (tree.node(g[0]).size, g.iter().map(|&i| (i, tree.path_of(i))).collect())).collect()
+    let (mut paths, mut places) = (Paths::default(), HashMap::new());
+    let mut file = |&id: &u32| {
+        let folder = *places.entry(tree.node(id).parent).or_insert_with_key(|&folder| {
+            paths.folders.push(tree.path_of(folder).into());
+            paths.folders.len() as u32 - 1
+        });
+        // all names of a tree have room in 32 bits
+        let (name, bytes) = (paths.names.len() as u32, tree.name_bytes(id));
+        paths.names.extend_from_slice(bytes);
+        File { id, folder, name, name_len: bytes.len() as u16 }
+    };
+    let same = same.map(|g| (tree.node(g[0]).size, g.iter().map(&mut file).collect())).collect();
+    (same, paths)
 }
 
-fn find(todo: Vec<(u64, Vec<File>)>, p: &Progress) -> Vec<Group> {
-    let sum = |v: &[(u64, Vec<File>)], most: u64| {
+fn find(todo: Vec<Alike>, paths: &Paths, p: &Progress) -> Vec<Group> {
+    let sum = |v: &[Alike], most: u64| {
         v.iter().map(|(s, f)| s.min(&most).saturating_mul(f.len() as u64)).fold(0, u64::saturating_add)
     };
     p.total.store(sum(&todo, HEAD), Relaxed);
-    let close = split(todo, HEAD, p);
+    let close = split(todo, paths, HEAD, p);
     let (done, open): (Vec<_>, Vec<_>) = close.into_iter().partition(|g| g.0 <= HEAD);
     p.total.fetch_add(sum(&open, u64::MAX), Relaxed);
-    let all = done.into_iter().chain(split(open, u64::MAX, p));
-    let mut all: Vec<Group> = all.map(|(size, f)| Group { size, ids: f.into_iter().map(|f| f.0).collect() }).collect();
+    let all = done.into_iter().chain(split(open, paths, u64::MAX, p));
+    let mut all: Vec<Group> = all.map(|(size, f)| Group { size, ids: f.into_iter().map(|f| f.id).collect() }).collect();
     in_order(&mut all);
     all
 }
 
 /// Divides each group by the first `most` bytes of its files. Files that cannot be read drop out.
-fn split(todo: Vec<(u64, Vec<File>)>, most: u64, p: &Progress) -> Vec<(u64, Vec<File>)> {
+fn split(todo: Vec<Alike>, paths: &Paths, most: u64, p: &Progress) -> Vec<Alike> {
     todo.into_par_iter()
         .flat_map_iter(|(size, files)| {
-            let sums: Vec<_> = files.par_iter().map(|f| sum_of(&f.1, most, p)).collect();
+            let sums: Vec<_> = files.par_iter().map(|f| sum_of(&paths.of(*f), most, p)).collect();
             let mut by: HashMap<[u8; 32], Vec<File>> = HashMap::new();
             for (f, s) in files.into_iter().zip(sums) {
                 if let Some((s, len)) = s
@@ -537,7 +581,7 @@ mod tests {
         let ids = ["a", "b", "c", "d"].map(|name| b.add(0, name, Kind::File(100), 0));
         ids[..2].iter().for_each(|&i| b.flag(i, CLOUD));
         let mut t = b.build();
-        let names = |t: &Tree| same_size(t, 0, 1).iter().map(|g| g.1.len()).collect::<Vec<_>>();
+        let names = |t: &Tree| same_size(t, 0, 1).0.iter().map(|g| g.1.len()).collect::<Vec<_>>();
         assert_eq!(names(&t), [4]);
         t.empty(ids[0]);
         t.empty(ids[2]);
