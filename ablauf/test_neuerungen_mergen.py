@@ -73,27 +73,34 @@ for nothing in [{"latest": None}, {"branch": "x"}, {"branch": "neuerungen-v1.1.0
     assert play(**nothing)[:2] == (0, []), nothing
 # fremde Änderungen im Branch kommen nicht an den Regeln vorbei
 code, calls, text = play(files=[NEWS, {"filename": "src/main.rs", "status": "modified"}])
-assert (code, calls) == (0, []) and "::warning::o/r: neuerungen-v1.2.0 ändert mehr" in text
+assert (code, calls) == (0, [])
+assert "::warning::o/r: neuerungen-v1.2.0 ändert mehr" in text
 # GitHub nennt höchstens 300 Dateien: Fehlt vielleicht etwas in der Liste, mergt es ein Mensch
 many = [{"filename": f"neuerungen/{n}.md", "status": "removed"} for n in range(299)]
 assert play(files=many)[:2] == (0, ["create", "merge 7"])
 code, calls, text = play(files=[NEWS, *many])
-assert (code, calls) == (0, []) and "::warning::o/r: neuerungen-v1.2.0 ändert zu viele Dateien" in text
+assert (code, calls) == (0, [])
+assert "::warning::o/r: neuerungen-v1.2.0 ändert zu viele Dateien" in text
 # PRs von anderen bleiben, wie sie sind
 assert play(pr=theirs)[:2] == (0, [])
 assert play(pr=ours)[:2] == (0, ["merge 5"])
 # rot: einmal als Fehler, danach nur noch als Warnung und ohne zu warten
 code, calls, text = play(merges=(False,), checks=[fail])
-assert (code, calls) == (1, ["create", "merge 7"]) and "::error::" in text and "nicht bestanden: ci" in text
+assert (code, calls) == (1, ["create", "merge 7"])
+assert "::error::" in text
+assert "nicht bestanden: ci" in text
 code, calls, text = play(merges=(False,), checks=[fail], pr=ours)
-assert (code, calls) == (0, ["merge 5"]) and "::warning::" in text
+assert (code, calls) == (0, ["merge 5"])
+assert "::warning::" in text
 assert play(merges=(False,), pr=ours)[:2] == (0, ["merge 5"])
 # irgendwann ist Schluss
 code, calls, _ = play(merges=(False,))
-assert code == 1 and calls.count("merge 7") == m.ROUNDS
+assert (code, calls.count("merge 7")) == (1, m.ROUNDS)
 # falsches Token: eine Meldung statt eines Tracebacks
 code, calls, text = play(login="gh: Resource not accessible (HTTP 403)")
-assert (code, calls) == (1, []) and text.startswith("::error::") and "HTTP 403" in text
+assert (code, calls) == (1, [])
+assert text.startswith("::error::")
+assert "HTTP 403" in text
 
 
 def call(*args):
@@ -108,10 +115,13 @@ def call(*args):
 # nur mit dem Schalter geht es los, sonst steht da, was das Skript macht
 for args in [["-h"], ["--help"], ["--mergen", "--help"]]:
     code, out, err = call(*args)
-    assert code == 0 and "„neuerungen-<Tag>“" in out and not err, args
+    assert (code, err) == (0, ""), args
+    assert "„neuerungen-<Tag>“" in out, args
 for args in [[], ["--mergne"], ["--mergen", "platzwart"]]:
     code, out, err = call(*args)
-    assert code == 1 and "„neuerungen-<Tag>“" in err and not out, args
+    assert (code, out) == (1, ""), args
+    assert "„neuerungen-<Tag>“" in err, args
 code, out, err = call("--mergen")
-assert code == 1 and out.startswith("::error::") and not err, (out, err)
+assert (code, err) == (1, "")
+assert out.startswith("::error::"), out
 print("ok")

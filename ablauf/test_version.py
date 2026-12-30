@@ -57,7 +57,10 @@ for script, *args in [["version.py"], ["version.py", "eintragen"], ["version.py"
                       ["neuerungen.py"], ["lizenzen.py"]]:
     done = subprocess.run([sys.executable, folder / script, *args], capture_output=True, env=os.environ | {"PYTHONIOENCODING": "cp1252"})
     said = done.stderr.decode("utf-8")
-    assert done.returncode == 1 and "Aufruf im Ordner des Programms" in said and not said.isascii() and "Traceback" not in said, (script, args, said)
+    assert done.returncode == 1, (script, args, said)
+    assert "Aufruf im Ordner des Programms" in said, (script, args, said)
+    assert not said.isascii(), (script, args, said)
+    assert "Traceback" not in said, (script, args, said)
 
 back = os.getcwd()
 with tempfile.TemporaryDirectory() as folder:
