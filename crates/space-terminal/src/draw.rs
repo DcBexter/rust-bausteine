@@ -108,6 +108,16 @@ fn wrapped(text: &str, most: usize) -> Vec<String> {
     lines
 }
 
+/// One line of these parts. Those with the highest number give way first when not all fit; 0 stays.
+fn fitting(mut parts: Vec<(Span<'static>, u8)>, width: usize) -> Line<'static> {
+    while parts.iter().map(|p| p.0.width()).sum::<usize>() > width
+        && let Some((least, _)) = parts.iter().enumerate().max_by_key(|(_, p)| p.1).filter(|(_, p)| p.1 > 0)
+    {
+        parts.remove(least);
+    }
+    Line::from(parts.into_iter().map(|p| p.0).collect::<Vec<_>>())
+}
+
 impl View {
     /// Draws the view into `area`: where one is, a line about it, the list, and at the bottom the keys.
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
@@ -190,7 +200,7 @@ impl View {
             vec![("Enter", t("fertig", "done"), 0), ("*?", t("Platzhalter", "wildcards"), 0)]
         } else if self.session.tree().is_none() {
             vec![
-                ("↑↓", t("wählen", "choose"), 0),
+                ("↑↓", t("wählen", "choose"), 1),
                 ("Enter", t("einlesen", "read"), 0),
                 ("g", t("Ordner angeben", "name a folder"), 0),
             ]
@@ -245,17 +255,23 @@ impl View {
                 Way::Bin => t("Kommt in den Papierkorb …", "Goes into the recycle bin …"),
             };
             let how_far = format!("  {at}/{of}  Esc {}", t("bricht ab", "stops"));
+            if cells(what) + cells(&how_far) > width {
+                return Text::from(vec![what.yellow().into(), how_far.dim().into()]);
+            }
             return Line::from(vec![what.yellow(), how_far.dim()]).into();
         }
         if let Some((job, _)) = self.session.reading() {
             let so_far = files(job.p.files.load(Relaxed) as u64);
             return format!("{} {so_far}", t("Wird neu eingelesen:", "Reading again:")).yellow().into();
         }
-        let Some(tree) = self.session.tree() else { return self.note.clone().green().into() };
+        let note = wrapped(&harmless(&self.note), width);
+        let Some(tree) = self.session.tree().filter(|_| note.len() == 1) else {
+            return note.into_iter().map(|l| Line::from(l.green())).collect();
+        };
         let first = match self.show {
             _ if !self.note.is_empty() => harmless(&self.note).green().into(),
             Show::Dups => self.info_dups(width),
-            Show::Files => self.info_files(),
+            Show::Files => self.info_files(width),
             Show::Folders => self.info_drive(width),
         };
         Text::from(vec![first, self.about(tree, width)])
@@ -297,23 +313,25 @@ impl View {
         l
     }
 
-    fn info_files(&self) -> Line<'static> {
+    fn info_files(&self, width: usize) -> Line<'static> {
         let what = if self.query.is_empty() && !self.typing {
             t("Größte Dateien", "Largest files").bold()
         } else {
             format!("/{}", self.query).bold()
         };
         let cursor = if self.typing { "▏" } else { "" };
-        let found = format!("   {} · {}", files(self.found.0 as u64), bytes(self.found.1));
-        Line::from(vec![what, cursor.cyan(), found.dim()])
+        let found = format!("   {}", files(self.found.0 as u64)).dim();
+        let sum = format!(" · {}", bytes(self.found.1)).dim();
+        fitting(vec![(what, 0), (cursor.cyan(), 0), (found, 1), (sum, 2)], width)
     }
 
     fn info_dups(&self, width: usize) -> Line<'static> {
         if let Some(p) = self.session.comparing() {
             let (read, total) = (p.read.load(Relaxed), p.total.load(Relaxed));
-            let text =
-                format!("  {} {} {}  Esc {}", bytes(read), t("von", "of"), bytes(total), t("bricht ab", "stops"));
-            let room = width.saturating_sub(text.chars().count()).min(40);
+            let of = format!(" {} {}", t("von", "of"), bytes(total));
+            let text = |of: &str| format!("  {}{of}  Esc {}", bytes(read), t("bricht ab", "stops"));
+            let text = if cells(&text(&of)) <= width { text(&of) } else { text("") };
+            let room = width.saturating_sub(cells(&text)).min(40);
             let mut l = Line::from(bar_spans(part(read, total).min(1.0), room, Color::Cyan));
             l.push_span(text.dim());
             return l;
@@ -325,9 +343,10 @@ impl View {
         }
         let groups = self.session.groups().unwrap_or_default();
         let spare = groups.iter().map(|g| g.spare()).fold(0, u64::saturating_add);
-        let text = format!("   {} {}", bytes(spare), t("lassen sich sparen", "can be saved"));
+        let text = format!("{} {}", bytes(spare), t("lassen sich sparen", "can be saved"));
         let least = format!("   {} {}", t("Dateien ab", "files from"), bytes(self.dup_least));
-        Line::from(vec![t("Gleicher Inhalt", "Same content").bold(), text.into(), least.dim()])
+        let head = format!("{}   ", t("Gleicher Inhalt", "Same content")).bold();
+        fitting(vec![(head, 1), (text.into(), 0), (least.dim(), 2)], width)
     }
 
     fn progress(&self, f: &mut Frame, area: Rect) {
@@ -455,29 +474,32 @@ impl View {
 
     fn drive_rows(&self, f: &mut Frame, area: Rect, shown: Range<usize>) {
         if self.session.drives.is_empty() {
-            return f.render_widget("…".dim(), area);
+            let none = t("Kein Laufwerk gefunden", "No drive found");
+            return f.render_widget(if self.session.is_listing() { "…" } else { none }.dim(), area);
         }
+        let name = |d: &Drive| (harmless(&d.path.display().to_string()), harmless(&d.label));
+        // which drive it is matters most: the bar gives way first
+        let longest = self.session.drives.iter().map(|d| cells(&name(d).0) + 2 + cells(&name(d).1)).max().unwrap_or(0);
+        let rest = (area.width as usize).saturating_sub(1 + 7 + 14 + 4);
+        let bar_width = Some(rest.saturating_sub(longest).min(24)).filter(|&w| w >= 6).unwrap_or(0);
+        let widths = [1, bar_width, 7, 14];
         let rows = shown.map(|i| {
             let d = &self.session.drives[i];
             let used = part(d.used(), d.total);
-            let path = harmless(&d.path.display().to_string());
+            let (path, label) = name(d);
+            let path = end_of(path, rest - bar_width);
+            let room = (rest - bar_width).saturating_sub(cells(&path) + 2);
+            let label = if room > 1 { format!("  {}", middle_out(label, room)) } else { String::new() };
             Row::new([
                 pointer(i == self.at),
-                Line::from(vec![path.bold(), format!("  {}", harmless(&d.label)).dim()]).into(),
-                Line::from(bar_spans(used, 24, full_color(used))).into(),
+                Line::from(vec![path.bold(), label.dim()]).into(),
+                Line::from(bar_spans(used, bar_width, full_color(used))).into(),
                 right(percent(used)),
                 right(format!("{} {}", bytes(d.free), t("frei", "free"))).dim(),
             ])
             .style(chosen(i == self.at))
         });
-        let widths = [
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(24),
-            Constraint::Length(7),
-            Constraint::Length(14),
-        ];
-        f.render_widget(Table::new(rows, widths), area);
+        f.render_widget(Table::new(rows, columns(&widths, 1, rest - bar_width)), area);
     }
 }
 

@@ -386,6 +386,54 @@ fn keys_give_way_in_a_narrow_window() {
     }
 }
 
+/// In the narrowest window people have it is still clear which drive is which, and what the keys do.
+#[test]
+fn drives_have_names_in_a_narrow_window() {
+    let drive = |path: &str, label: &str, free: u64| space::scan::Drive {
+        path: path.into(),
+        label: label.into(),
+        total: 1000 << 30,
+        free: free << 30,
+        ..Default::default()
+    };
+    let mut v = view();
+    let drives =
+        vec![drive("C:\\", "Windows", 60), drive("D:\\", "Daten von allen Rechnern", 400), drive("E:\\", "", 999)];
+    v.session.invent(drives, Builder::new("C:\\").build(), Duration::ZERO);
+    let p = picture_of(&mut v, 40, 10);
+    for text in
+        ["C:\\  Windows", "D:\\  Date…nern", "E:\\", "94,0 %", "60,0 GB frei", "Enter einlesen  g Ordner angeben"]
+    {
+        assert!(p.contains(text), "{text}: {p}");
+    }
+    let p = picture_of(&mut v, 80, 10);
+    assert!(p.contains("Daten von allen Rechnern") && p.contains('█'), "{p}");
+
+    // none at all, and nothing that still looks for one
+    let mut v = view();
+    v.session.invent(Vec::new(), Builder::new("C:\\").build(), Duration::ZERO);
+    assert!(picture_of(&mut v, 40, 10).contains("Kein Laufwerk gefunden"));
+}
+
+/// What a line above the list says is there to its end, as well as the way to stop.
+#[test]
+fn hints_are_whole_in_a_narrow_window() {
+    let mut v = invented();
+    settle(&mut v);
+    press(&mut v, &[KeyCode::Char('d'), KeyCode::Enter]);
+    let p = picture_of(&mut v, 40, 10);
+    assert!(p.contains("Kommt in den Papierkorb …") && p.contains("0/1  Esc bricht ab"), "{p}");
+    let Some(Action::Delete { paths, .. }) = v.actions().pop() else { panic!() };
+    v.session.deleted(vec![Outcome { path: paths[0].clone(), left: Left::Nothing, why: None }]);
+    settle(&mut v);
+    let p = picture_of(&mut v, 40, 10);
+    let (a, b) = ("90 B im Papierkorb. Der Platz wird frei,", "sobald er geleert ist.");
+    assert!(p.contains(a) && p.contains(b), "{p}");
+    v.show(Show::Files);
+    press(&mut v, &[KeyCode::Up]);
+    assert!(picture_of(&mut v, 24, 10).contains("Größte Dateien   1 Datei"));
+}
+
 /// `cargo test -p space-terminal pictures -- --ignored --nocapture` shows how it looks.
 #[test]
 #[ignore = "to look at"]
