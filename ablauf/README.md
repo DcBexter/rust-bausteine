@@ -151,6 +151,13 @@ Sie erscheinen im Update-Fenster und werden von Menschen gelesen, die das Progra
 
 Technisches gehört im Release von `rust-bausteine` unter eine andere Überschrift, etwa `## Für Entwickler`. Von selbst kommen nur Punkte unter „Neu“ und „New“ in die Programme, und `neuerungen.py` lässt weg, was trotzdem technisch klingt. Bleibt nichts übrig, steht dort „Kleine Verbesserungen im Hintergrund“.
 
+Hier steht hinter jedem Punkt unter „Neu“ und „New“, zu welchen Crates er gehört. Ein Programm übernimmt ihn nur, wenn es eine davon benutzt, die Angabe selbst fällt dabei weg. `alle` ist für das, was jedes Programm betrifft, etwa das Setup. `test_neuerungen.py` lehnt Punkte ohne Angabe ab.
+
+```markdown
+- **Duplikate suchen:** braucht weniger Speicher. <!-- space -->
+- **Setup:** fragt nicht mehr nach dem Ordner. <!-- alle -->
+```
+
 ## Eine neue Version kommt in die Programme
 
 1. Hier das Release starten.
