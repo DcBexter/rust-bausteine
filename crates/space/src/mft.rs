@@ -35,8 +35,6 @@ const BAD_CLUSTERS: u64 = 8;
 const DATA: u32 = 0x80;
 /// What makes a file a link or one of a cloud.
 const REPARSE: u32 = 0xC0;
-/// A cloud.
-const CLOUD_TAG: u32 = 0x9000_001A;
 /// No volume is that large, and three such numbers still add up.
 const MOST: u64 = 1 << 62;
 const PIECE: u64 = 4 << 20;
@@ -200,9 +198,11 @@ impl Said {
                 _ => {}
             }
         }
-        // Links have no content of their own. So it is a cloud, and there is no need for a read for each of its files.
-        if said.outside.is_some() && said.size > Some(0) {
-            (said.tag, said.outside) = (Some(CLOUD_TAG), None);
+        // What has content of its own is no link, and for the rest the attributes may be enough: files that a cloud has
+        // fetched back need no read for each of them. The tag may be that of a file compressed by Windows as well.
+        let plain = said.attributes & !FILE_ATTRIBUTE_REPARSE_POINT;
+        if said.outside.is_some() && said.size > Some(0) && marks(plain, None) == CLOUD {
+            (said.attributes, said.outside) = (plain, None);
         }
         said
     }
@@ -1043,9 +1043,12 @@ mod tests {
         const CLOUD_TAG: u32 = 0x9000_601A;
         const LINK_TAG: u32 = 0xA000_0003;
         let dir = tempfile::tempdir().unwrap();
-        // cluster 3 with that of a cloud, 30 with that of a link in the last one there is, and none behind it
+        // cluster 3 with that of a cloud, 20 with that of what Windows compressed, 21 with that of a server that stores
+        // the same only once, 30 with that of a link in the last one there is, and none behind it
         let mut disk = vec![0; 31 << 12];
         disk[3 << 12..][..4].copy_from_slice(&CLOUD_TAG.to_le_bytes());
+        disk[20 << 12..][..4].copy_from_slice(&0x8000_0017u32.to_le_bytes());
+        disk[21 << 12..][..4].copy_from_slice(&0x8000_0013u32.to_le_bytes());
         disk[30 << 12..][..4].copy_from_slice(&LINK_TAG.to_le_bytes());
         std::fs::write(dir.path().join("disk"), &disk).unwrap();
         let disk = File::open(dir.path().join("disk")).unwrap();
@@ -1063,7 +1066,12 @@ mod tests {
             (here("outside of the record", REPARSE).attr(0xC0, &outside(3)), CLOUD),
             (here("a link to a long path", REPARSE).attr(0xC0, &outside(30)), JUNCTION),
             (here("nobody can read it", REPARSE).attr(0xC0, &outside(100)), JUNCTION),
-            (here("a file has content", REPARSE).data("", 9, 0, None, &[]).attr(0xC0, &outside(100)), CLOUD),
+            (here("with content", REPARSE).data("", 9, 0, None, &[]).attr(0xC0, &outside(3)), CLOUD),
+            (here("compressed, outside", REPARSE).data("", 9, 0, None, &[]).attr(0xC0, &outside(20)), 0),
+            (here("deduplicated, outside", REPARSE).data("", 9, 0, None, &[]).attr(0xC0, &outside(21)), 0),
+            // not even read, as it is not on this computer whatever the tag says
+            (here("not here", REPARSE | 0x40_0000).data("", 9, 0, None, &[]).attr(0xC0, &outside(100)), CLOUD),
+            (here("not here, a link", REPARSE | 0x1000).attr(0xC0, &outside(30)), JUNCTION),
             (here("junction", REPARSE).resident(0xC0, &tag(LINK_TAG)), JUNCTION),
             (here("only the attribute says it", 0x40_0000), CLOUD),
             (here("a storage program", REPARSE).resident(0xC0, &tag(0xC000_0004)), CLOUD),
