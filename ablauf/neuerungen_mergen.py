@@ -104,40 +104,51 @@ def red(job):
             and result(check) in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED")]
 
 
-def main(*args):
-    if {"-h", "--help"} & set(args):
-        print(__doc__)
-        return
-    if args != ("--mergen",):
-        sys.exit(__doc__)
-    failed, jobs = False, []
+def candidates():
+    """In jedem Repo der PR, der zu mergen ist"""
     try:
         installed = repos()
     except GhError as error:
         print(f"::error::GitHub gibt die Repos der App nicht heraus, gebraucht wird ihr Token als GH_TOKEN: {' '.join(str(error).split())}")
         sys.exit(1)
     print(f"{len(installed)} öffentliche Repos: {', '.join(repo['name'] for repo in installed)}")
+    jobs = []
     for repo in installed:
         try:
             if job := candidate(repo):
                 jobs.append(job | {"main": repo["default_branch"]})
         except GhError as error:
             print(f"::warning::{repo['full_name']}: {error}")
+    return jobs
+
+
+def attempt(job, last):
+    """Ob der Lauf dadurch rot wird. None, solange der PR noch auf etwas wartet"""
+    link = f"https://github.com/{job['repo']}/pull/{job['number']}"
+    problem = merge(job)
+    if problem is None:
+        print(f"Gemergt: {link}")
+        return False
+    if names := red(job):
+        problem = f"nicht bestanden: {', '.join(names)}"
+    elif job["new"] and not last:
+        return None
+    # Eine Mail reicht: Beim nächsten Lauf ist der PR nicht mehr neu
+    print(f"::{'error' if job['new'] else 'warning'}::{link} nicht gemergt: {' '.join(problem.split())}")
+    return job["new"]
+
+
+def main(*args):
+    if {"-h", "--help"} & set(args):
+        print(__doc__)
+        return
+    if args != ("--mergen",):
+        sys.exit(__doc__)
+    failed, jobs = False, candidates()
     for round in range(ROUNDS):
-        for job in jobs[:]:
-            link = f"https://github.com/{job['repo']}/pull/{job['number']}"
-            problem = merge(job)
-            if problem is None:
-                print(f"Gemergt: {link}")
-            elif names := red(job):
-                problem = f"nicht bestanden: {', '.join(names)}"
-            elif job["new"] and round < ROUNDS - 1:
-                continue
-            jobs.remove(job)
-            if problem:
-                # Eine Mail reicht: Beim nächsten Lauf ist der PR nicht mehr neu
-                print(f"::{'error' if job['new'] else 'warning'}::{link} nicht gemergt: {' '.join(problem.split())}")
-                failed |= job["new"]
+        done = [(job, attempt(job, round == ROUNDS - 1)) for job in jobs]
+        failed |= any(result for _, result in done)
+        jobs = [job for job, result in done if result is None]
         if not jobs:
             break
         time.sleep(PAUSE)
