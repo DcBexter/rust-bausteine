@@ -296,22 +296,19 @@ pub(crate) fn id(file: &File) -> Option<FileId> {
     shared_id(number, standard.EndOfFile, basic.LastWriteTime)
 }
 
-/// Attributes and the kind of reparse point, in our words.
-fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
-    let has = |attribute: u32| attributes & attribute != 0;
-    let reparse = has(FILE_ATTRIBUTE_REPARSE_POINT);
+/// What a file or folder of Windows stands for, see `Entry::is_link` and `Entry::is_cloud`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marks {
+    pub is_link: bool,
+    pub is_cloud: bool,
+}
+
+/// Reads it from the attributes and the tag of the reparse point, zero when that is not known. For whoever gets them in
+/// another way than by `walk`, as from the file table: so there is one rule for what a cloud keeps.
+pub fn marks(attributes: u32, tag: u32) -> Marks {
+    let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     // Bit 29 of the tag: stands for another place (symbolic link, junction). Without a tag nobody knows.
-    let link = reparse && (tag == 0 || tag & 0x2000_0000 != 0);
-    let remote = has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE);
-    // Kinds that are plain files of this computer. The last one starts an app from the store.
-    let plain = matches!(
-        tag,
-        IO_REPARSE_TAG_WOF
-            | IO_REPARSE_TAG_DEDUP
-            | IO_REPARSE_TAG_SIS
-            | IO_REPARSE_TAG_WCI
-            | IO_REPARSE_TAG_APPEXECLINK
-    );
+    let is_link = reparse && (tag == 0 || tag & 0x2000_0000 != 0);
     // Kinds of programs that keep the content elsewhere: clouds have 16 tags, storage programs their own.
     // Numbers without the highest bit are not from Microsoft, and nearly all of them belong to storage programs.
     let kept = tag & 0x8000_0000 == 0
@@ -325,14 +322,32 @@ fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
                 | IO_REPARSE_TAG_FILE_PLACEHOLDER
                 | IO_REPARSE_TAG_PROJFS
         );
-    let cloud = !link && (remote || (reparse && kept));
+    Marks { is_link, is_cloud: !is_link && (attributes & REMOTE != 0 || (reparse && kept)) }
+}
+
+/// The content is not on this computer.
+const REMOTE: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
+
+/// Attributes and the kind of reparse point, in our words.
+fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
+    let has = |attribute: u32| attributes & attribute != 0;
+    let Marks { is_link: link, is_cloud: cloud } = marks(attributes, tag);
+    // Kinds that are plain files of this computer. The last one starts an app from the store.
+    let plain = matches!(
+        tag,
+        IO_REPARSE_TAG_WOF
+            | IO_REPARSE_TAG_DEDUP
+            | IO_REPARSE_TAG_SIS
+            | IO_REPARSE_TAG_WCI
+            | IO_REPARSE_TAG_APPEXECLINK
+    );
     Info {
         folder: has(FILE_ATTRIBUTE_DIRECTORY),
         link,
         // Sockets, and what nobody here knows.
-        special: reparse && !link && !cloud && !plain,
+        special: has(FILE_ATTRIBUTE_REPARSE_POINT) && !link && !cloud && !plain,
         cloud,
-        remote,
+        remote: has(REMOTE),
         readonly: has(FILE_ATTRIBUTE_READONLY),
         hidden: has(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
         bytes: bytes.max(0) as u64,

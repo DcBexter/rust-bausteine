@@ -28,6 +28,8 @@ pub use drives::{Drive, Kind, drives};
 pub use drives::{Mount, mounts};
 pub use pool::map;
 pub use remove::{Gone, Place, Skip, Stays, Way, Why, remove};
+#[cfg(windows)]
+pub use sys::{Marks, marks};
 
 /// Totals of a folder.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
