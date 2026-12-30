@@ -221,8 +221,11 @@ fn a_yes_does_not_wait_for_the_view_to_be_shown() {
     session.ask(vec![one], Way::ForGood);
     until(&mut rig, |v| v.session.question().is_some());
     assert_eq!(rig.state_mut().view.session.answer(true), None);
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    // it is looked at within a moment, and what was seen of it counts for a second. When a busy computer is later than that,
+    // the copy is gone already
+    std::thread::sleep(Duration::from_millis(200));
     std::fs::remove_file(dir.join(other)).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
     until(&mut rig, |v| !v.session.is_busy());
     assert!(!rig.state().asked.iter().any(|a| matches!(a, Action::Delete { .. })), "{:?}", rig.state().asked);
     let said = rig.state().view.message.as_ref().unwrap();

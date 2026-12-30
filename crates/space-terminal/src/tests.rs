@@ -652,11 +652,13 @@ fn a_yes_does_not_wait_for_the_next_key() {
     v.key(KeyCode::Char('j').into());
     assert_eq!(v.actions(), []);
     let since = Instant::now();
-    while since.elapsed().as_millis() < 1200 {
+    while since.elapsed().as_millis() < 300 {
         std::thread::sleep(Duration::from_millis(100));
         picture(&mut v);
     }
     std::fs::remove_file(dir.join(other)).unwrap();
+    // what was seen of it counts for a second, also when a busy computer looks late
+    std::thread::sleep(Duration::from_millis(1200));
     v.key(KeyCode::Down.into());
     assert_eq!(v.actions(), []);
     settle(&mut v);
