@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 /// The program looks by itself every six hours at most.
 const CHECK_INTERVAL: i64 = 6 * 60 * 60;
 
-/// So long GitHub may be silent. Without it a lost connection holds an installation for half an hour, and [`Progress::stop`]
-/// only counts between two reads.
+/// So long GitHub may be silent. Without it a lost connection holds an installation for half an hour, and one that was
+/// cancelled only ends between two reads.
 const SILENCE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
 
 /// A version that can be installed on this system.
@@ -32,13 +32,23 @@ pub type Found = Option<(String, String)>;
 pub struct Progress {
     pub loaded: AtomicU64,
     pub size: AtomicU64,
-    pub stop: AtomicBool,
+    decided: AtomicBool,
 }
 
 impl Progress {
-    pub fn is_loaded(&self) -> bool {
-        let size = self.size.load(Relaxed);
-        size > 0 && self.loaded.load(Relaxed) >= size
+    /// True for whoever comes first: the person who cancels, or the work that begins to replace the program. The other
+    /// one is too late.
+    pub fn decide(&self) -> bool {
+        !self.decided.swap(true, Relaxed)
+    }
+
+    pub fn is_decided(&self) -> bool {
+        self.decided.load(Relaxed)
+    }
+
+    /// Before the first step that changes something. Cancelled has no text, see [`crate::window`].
+    fn no_way_back(&self) -> Result<(), String> {
+        if self.decide() { Ok(()) } else { Err(String::new()) }
     }
 }
 
@@ -158,7 +168,7 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     let mut answer = agent.get(url).call().map_err(|error| no_answer(program, &error))?;
     let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
     let mut data = Vec::new();
-    while !progress.stop.load(Relaxed) {
+    while !progress.is_decided() {
         let read = body.by_ref().take(8 << 10).read_to_end(&mut data);
         if read.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))? == 0 {
             return Ok(data);
@@ -311,6 +321,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         let data = load(program, setup, progress)?;
         // an earlier version to go back to can have one that asks everything again
         if can_update(&data) {
+            progress.no_way_back()?;
             install_by_setup(program, &exe, for_all, &data)?;
             if program.terminal {
                 clean_up_beside(program, &exe);
@@ -326,6 +337,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let main = main.ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
     let data = load(program, main, progress)?;
     if let Some(Special { install, .. }) = special {
+        progress.no_way_back()?;
         return install(data);
     }
     let (mut swapped, mut _alone) = (Vec::new(), None);
@@ -334,9 +346,11 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         _alone = Some(alone(&exe).map_err(|error| not_replaced(program, &exe, &error))?);
         bring_companions_back(program, &exe)?;
         let files = new_files(program, &exe, version, &release, &data, progress)?;
+        progress.no_way_back()?;
         replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
+        progress.no_way_back()?;
         install_package(program, kind, &data).map_err(|error| not_replaced(program, &exe, &error))?;
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
@@ -1172,6 +1186,15 @@ mod tests {
         let error = download(&PROGRAM, &url, 1).unwrap_err();
         assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn either_cancelled_or_replaced() {
+        let progress = Progress::default();
+        assert!(progress.no_way_back().is_ok() && progress.is_decided() && !progress.decide());
+        let progress = Progress::default();
+        assert!(progress.decide());
+        assert_eq!(progress.no_way_back(), Err(String::new()));
     }
 
     #[test]
