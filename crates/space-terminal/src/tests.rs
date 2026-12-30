@@ -169,7 +169,13 @@ fn duplicates_and_deleting_for_good() {
     v.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT));
     settle(&mut v);
     assert!(!picture(&mut v).contains("übrig bleibt"));
-    press(&mut v, &[KeyCode::Char('j')]);
+    // nothing goes yet, and when it is given up here, that is said
+    v.key(KeyCode::Char('j').into());
+    assert!(v.info(80).to_string().starts_with("Kopien werden geprüft …  Esc bricht ab"), "{}", v.info(80));
+    v.key(KeyCode::Esc.into());
+    assert!(picture(&mut v).contains("Nichts wurde gelöscht.") && v.actions().is_empty());
+    press(&mut v, &[KeyCode::Char('D'), KeyCode::Char('j')]);
+    assert!(picture(&mut v).contains("Wird gelöscht …"));
     obey(&mut v);
     let p = picture(&mut v);
     assert!(p.contains("(3) gelöscht") && p.contains("Keine Duplikate"), "{p}");
@@ -290,12 +296,6 @@ fn everything_that_stayed_can_be_read() {
 }
 
 /// The names of an ordinary folder, in the narrowest window people have.
-#[test]
-fn nothing_is_cut_off_without_a_sign() {
-    let mut b = Builder::new("X:");
-    let data = b.add(0, "AppData", Kind::Folder, 0);
-    b.add(data, "x", Kind::File(9 << 30), 0);
-    let locked = b.add(0, "System Volume Information", Kind::Folder, 0);
 /// Of duplicates each has a reason of its own, as it names the copy that is missing.
 #[test]
 fn as_many_reasons_as_files_do_not_hold_it_up() {
@@ -310,6 +310,12 @@ fn as_many_reasons_as_files_do_not_hold_it_up() {
     assert_eq!(texts[999], "… und weitere: 49.334");
 }
 
+#[test]
+fn nothing_is_cut_off_without_a_sign() {
+    let mut b = Builder::new("X:");
+    let data = b.add(0, "AppData", Kind::Folder, 0);
+    b.add(data, "x", Kind::File(9 << 30), 0);
+    let locked = b.add(0, "System Volume Information", Kind::Folder, 0);
     b.flag(locked, space::tree::DENIED);
     let films = b.add(0, "OneDrive", Kind::Folder, 0);
     let photos = b.add(films, "Bilder und Filme von allen Reisen", Kind::Folder, 0);

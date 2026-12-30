@@ -404,6 +404,11 @@ impl Session {
         self.deleting.as_ref().map(|d| (d.question.way, d.at, d.of))
     }
 
+    /// While [`Session::deleting`]: the program was not told yet, as the copies that stay are looked at first.
+    pub fn is_checking(&self) -> bool {
+        self.deleting.as_ref().is_some_and(|d| d.check.is_some() || d.ready.is_some())
+    }
+
     /// The entries that are being deleted, by the paths in [`Action::Delete`]. None before there is one.
     pub fn going(&self) -> impl Iterator<Item = (&Path, u32)> {
         self.deleting.iter().flat_map(|d| d.ids.iter().map(|(path, &id)| (&**path, id)))
@@ -778,14 +783,14 @@ impl Session {
     }
 
     /// The person does not want to delete any more. `Action::StopDelete` for the program, if it was told to delete already;
-    /// otherwise that was all, and `News::Deleted` comes with an empty report.
+    /// otherwise that was all, and `News::Deleted` says that nothing was deleted.
     pub fn stop_delete(&mut self) -> Option<Action> {
-        let deleting = self.deleting.as_ref()?;
-        if deleting.check.is_none() && deleting.ready.is_none() {
+        self.deleting.as_ref()?;
+        if !self.is_checking() {
             return Some(Action::StopDelete);
         }
         self.deleting = None;
-        self.news.push(News::Deleted(Report::default()));
+        self.news.push(News::Deleted(Report { done: nothing_deleted(), problems: Vec::new() }));
         (self.wake)();
         None
     }
@@ -862,6 +867,8 @@ impl Session {
             // not what the entries took up: a file that has another name somewhere else still takes it up
             let freed = if all { whole } else { whole.saturating_sub(tree.node(tree.root).alloc) };
             report.done = freed_note(gone.len() as u64, freed, way);
+        } else if report.problems.is_empty() {
+            report.done = nothing_deleted();
         }
         if all {
             // nothing is left to show
@@ -1221,6 +1228,11 @@ fn last_copies(tree: Arc<Tree>, going: Vec<u32>, parted: &[dups::Group], look: &
         }
     }
     checked
+}
+
+/// After the person has ended it.
+fn nothing_deleted() -> String {
+    t("Nichts wurde gelöscht.", "Nothing was deleted.").into()
 }
 
 /// "1,2 GB (3) gelöscht."
@@ -1983,7 +1995,7 @@ mod tests {
         let mut s = asked_about_a_copy(&dir);
         let again = s.question.clone();
         assert_eq!(s.answer(true), None);
-        assert_eq!(s.deleting(), Some((Way::ForGood, 0, 1)));
+        assert_eq!((s.deleting(), s.is_checking()), (Some((Way::ForGood, 0, 1)), true));
 
         // instead of a drive that is gone
         let (drive, rx) = mpsc::channel();
@@ -1994,7 +2006,8 @@ mod tests {
         }
         assert_eq!(s.stop_delete(), None);
         assert!(!s.is_busy() && stop.load(Relaxed), "the drive is asked no more");
-        assert!(matches!(&s.news()[..], [News::Deleted(r)] if *r == Report::default()));
+        let none = Report { done: "Nichts wurde gelöscht.".into(), problems: Vec::new() };
+        assert!(matches!(&s.news()[..], [News::Deleted(r)] if *r == none));
         let nothing = Checked { paths: Vec::new(), ids: Vec::new(), held: Vec::new(), at: Instant::now() };
         assert!(drive.send(nothing).is_err() && s.go_ahead().is_none());
 
@@ -2008,10 +2021,11 @@ mod tests {
         // after that it is up to the program
         s.question = again.clone();
         assert!(yes(&mut s).0.is_some());
+        assert!(!s.is_checking());
         assert_eq!(s.stop_delete(), Some(Action::StopDelete));
         assert!(s.is_busy());
         s.deleted(Vec::new());
-        settle(&mut s);
+        assert!(settle(&mut s).iter().any(|n| matches!(n, News::Deleted(r) if *r == none)));
 
         s.question = again;
         assert_eq!(s.answer(true), None);

@@ -324,11 +324,12 @@ impl View {
     /// Deleting, bringing back or reading. False when there is nothing of that.
     fn what_goes_on(&mut self, ui: &mut Ui, high: f32) -> bool {
         if let Some((way, at, of)) = self.session.deleting() {
-            let what = match way {
-                Way::ForGood => t("Wird gelöscht:", "Deleting:"),
-                Way::Bin => t("In den Papierkorb:", "To the recycle bin:"),
+            let so_far = |what| format!("{what} {} {} {}", count(at as u64), t("von", "of"), count(of as u64));
+            let text = match way {
+                _ if self.session.is_checking() => t("Kopien werden geprüft …", "Copies are being checked …").into(),
+                Way::ForGood => so_far(t("Wird gelöscht:", "Deleting:")),
+                Way::Bin => so_far(t("In den Papierkorb:", "To the recycle bin:")),
             };
-            let text = format!("{what} {} {} {}", count(at as u64), t("von", "of"), count(of as u64));
             spinner(ui, high).labelled_by(ui.label(text).id);
             if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
                 self.todo.push(Do::StopDelete);

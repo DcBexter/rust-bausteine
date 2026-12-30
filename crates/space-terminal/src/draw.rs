@@ -251,13 +251,16 @@ impl View {
     }
 
     /// Above the list: a message, the search, or how full the drive is.
-    fn info(&self, width: usize) -> Text<'static> {
+    pub(crate) fn info(&self, width: usize) -> Text<'static> {
         if let Some((way, at, of)) = self.session.deleting() {
+            let checking = self.session.is_checking();
             let what = match way {
+                _ if checking => t("Kopien werden geprüft …", "Copies are being checked …"),
                 Way::ForGood => t("Wird gelöscht …", "Being deleted …"),
                 Way::Bin => t("Kommt in den Papierkorb …", "Goes into the recycle bin …"),
             };
-            let how_far = format!("  {at}/{of}  Esc {}", t("bricht ab", "stops"));
+            let number = if checking { String::new() } else { format!("  {at}/{of}") };
+            let how_far = format!("{number}  Esc {}", t("bricht ab", "stops"));
             if cells(what) + cells(&how_far) > width {
                 return Text::from(vec![what.yellow().into(), how_far.dim().into()]);
             }
