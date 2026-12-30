@@ -26,7 +26,8 @@ impl Drop for Scratch {
 
 fn scratch_in(base: &Path) -> Scratch {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let dir = base.join(format!("files-test-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed)));
+    // `in_bin` looks for the name in the notes. The end keeps folder 1 from being found in the name of folder 10.
+    let dir = base.join(format!("files-test-{}-{}-", std::process::id(), COUNT.fetch_add(1, Relaxed)));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("sub/empty")).unwrap();
     fs::write(dir.join("a.log"), b"12345").unwrap();
