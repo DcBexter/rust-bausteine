@@ -71,6 +71,11 @@ pub fn tidy(path: &str) -> PathBuf {
     })
 }
 
+/// The same for a path that need not be text. Such a one stays as it is: the rest of the way needs text.
+pub fn tidy_path(path: &Path) -> PathBuf {
+    path.to_str().map_or_else(|| path.into(), tidy)
+}
+
 /// The path as Windows takes it without its limit of 260 characters.
 pub fn long_path(path: &Path) -> PathBuf {
     let s = path.as_os_str().as_encoded_bytes();

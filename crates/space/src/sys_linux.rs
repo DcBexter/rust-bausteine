@@ -3,7 +3,7 @@
 use crate::scan::{self, Drive};
 pub use files::{Mount, mounts};
 use std::collections::BTreeSet;
-use std::ffi::{CString, OsStr};
+use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -152,7 +152,12 @@ pub fn plain(path: &str) -> PathBuf {
 /// A path as a person or another program gives it, the way the rest wants it: whole and without links, so that what must
 /// not be deleted is recognized.
 pub fn tidy(path: &str) -> PathBuf {
-    std::fs::canonicalize(OsStr::new(path)).unwrap_or_else(|_| path.into())
+    tidy_path(Path::new(path))
+}
+
+/// The same for a name that need not be text.
+pub fn tidy_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.into())
 }
 
 /// Linux has no limit that must be got around, as Windows does.

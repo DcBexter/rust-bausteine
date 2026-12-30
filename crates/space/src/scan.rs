@@ -105,7 +105,7 @@ pub(crate) fn begin(path: PathBuf, what: What, wake: impl Fn() + Send + 'static)
         let whole = what != What::Again;
         let around = at.parent().filter(|_| what == What::Around && at.is_file());
         let at = around.unwrap_or(&at);
-        let at = at.to_str().filter(|_| whole).map_or_else(|| at.into(), tidy);
+        let at = if whole { sys::tidy_path(at) } else { at.into() };
         let read = scan(&at, whole && is_admin(), &progress);
         if read.is_err() && at.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
             is_missing.store(true, Relaxed);
@@ -310,5 +310,19 @@ mod tests {
         let stopped = Progress { stop: true.into(), ..Default::default() };
         assert_eq!(scan(dir, false, &stopped).unwrap_err(), "Abgebrochen.");
         assert!(scan(&dir.join("fehlt"), false, &Progress::default()).is_err());
+    }
+
+    /// What must not be deleted is recognized by the real path, whatever the name of the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_whose_name_is_no_text_are_followed() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("echt");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join(std::ffi::OsStr::from_bytes(b"weg \xFF"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let read = start(link, true, || {}).rx.recv().unwrap();
+        assert_eq!(read.0.unwrap().tree.path, real.canonicalize().unwrap());
     }
 }
