@@ -88,6 +88,7 @@ pub(crate) enum Do {
     /// Looks for duplicates in this folder.
     FindDups(u32),
     StopDups,
+    StopDelete,
     Mark(Which),
     Undo,
     Open,
@@ -427,6 +428,7 @@ impl View {
                 }
             }
         }
+        self.actions.extend(self.session.go_ahead());
         let Some(hits) =
             self.files.rx.as_ref().map(|rx| rx.try_recv()).filter(|hits| *hits != Err(TryRecvError::Empty))
         else {
@@ -836,7 +838,7 @@ impl View {
     /// What the button "Cancel" in sight would end.
     fn what_to_stop(&self) -> Option<Do> {
         if self.session.deleting().is_some() {
-            Some(Do::Ask(Action::StopDelete))
+            Some(Do::StopDelete)
         } else if self.session.reading().is_some() {
             Some(Do::Stop)
         } else {
@@ -968,6 +970,7 @@ impl View {
                 self.session.find_dups_in(folder, self.settings.dup_least);
             }
             Do::StopDups => self.session.stop_dups(),
+            Do::StopDelete => self.actions.extend(self.session.stop_delete()),
             Do::Mark(which) => self.mark(which),
             Do::Undo => {
                 self.note.clear();

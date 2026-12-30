@@ -327,7 +327,7 @@ impl View {
             let text = format!("{what} {} {} {}", count(at as u64), t("von", "of"), count(of as u64));
             spinner(ui, high).labelled_by(ui.label(text).id);
             if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
-                self.todo.push(Do::Ask(Action::StopDelete));
+                self.todo.push(Do::StopDelete);
             }
             return true;
         }

@@ -9,6 +9,7 @@
 //! let mut view = space_terminal::View::new(std::sync::Arc::new(stays), || {});
 //! term.draw(|f| view.draw(f, f.area()))?; // and again while `view.is_waiting()`, about 30 times a second
 //! if !view.key(key) { /* the key is for the program */ }
+//! // also after drawing without a key: before duplicates go, another thread looks at the copies that stay
 //! for action in view.actions() { /* do it, then view.session.deleted(outcomes) */ }
 //! # Ok(())
 //! # }
@@ -125,7 +126,7 @@ impl View {
         }
     }
 
-    /// What the person wants the program to do since the last time.
+    /// What the person wants the program to do since the last time. To be asked after each key and each `draw`.
     pub fn actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
     }
@@ -186,6 +187,7 @@ impl View {
                 }
             }
         }
+        self.actions.extend(self.session.go_ahead());
     }
 
     fn begin(&mut self) {
@@ -369,7 +371,7 @@ impl View {
             return true;
         }
         if self.session.deleting().is_some() && k.code == KeyCode::Esc {
-            self.actions.push(Action::StopDelete);
+            self.actions.extend(self.session.stop_delete());
             return true;
         }
         self.key_list(k)

@@ -36,7 +36,8 @@ fn press(v: &mut View, keys: &[KeyCode]) {
 fn settle(v: &mut View) {
     let since = Instant::now();
     v.collect();
-    while v.is_waiting() && v.session.deleting().is_none() {
+    // from then on it is up to the program
+    while v.is_waiting() && v.session.going().next().is_none() {
         assert!(since.elapsed().as_secs() < 20);
         std::thread::sleep(Duration::from_millis(2));
         v.collect();
@@ -586,6 +587,7 @@ fn the_question_is_seen_as_a_whole_or_nothing_goes() {
     }
     picture_of(&mut v, 80, 14);
     v.key(KeyCode::Char('j').into());
+    settle(&mut v);
     assert_eq!(obey(&mut v).len(), 1);
     assert!(names.iter().filter(|name| dir.join(name).exists()).eq(&["bleibt"]));
 }

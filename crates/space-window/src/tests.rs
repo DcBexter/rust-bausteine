@@ -189,6 +189,14 @@ fn a_session() {
     rig.get_by_label_contains("Alle bis auf die neueste").click();
     rig.run_steps(3);
     assert_eq!(rig.state().view.sel.sum.0, 1);
+    // only once the copy that stays was looked at, the program hears of it
+    key(&mut rig, Modifiers::SHIFT, Key::Delete);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.get_by_role_and_label(Role::Button, "Endgültig löschen").click();
+    until(&mut rig, |v| v.session.going().count() == 1);
+    assert!(matches!(&rig.state().asked[2..], [Action::Delete { paths, .. }] if paths.len() == 1));
+    rig.state_mut().view.session.deleted(Vec::new());
+    until(&mut rig, |v| !v.session.is_busy());
     rig.get_by_label("Neu einlesen (F5)").click();
     rig.run_steps(1);
     until(&mut rig, |v| !v.session.is_busy());

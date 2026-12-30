@@ -133,26 +133,25 @@ impl Known {
         self.shown.iter().flatten().chain(&self.unlisted)
     }
 
-    /// Of how many groups no file would be left. Files also go with a folder they lie in.
-    pub fn lost(&self, tree: &Tree, going: &[u32]) -> usize {
-        let going: HashSet<u32> = going.iter().copied().collect();
-        self.all().filter(|g| g.ids.iter().all(|&i| tree.up(i).any(|a| going.contains(&a)))).count()
-    }
-
-    /// The groups of which some files go and others stay: the entries of `going` they go with, and what stays.
-    pub fn parted(&self, tree: &Tree, going: &[u32]) -> Vec<(Vec<u32>, Vec<u32>)> {
-        let going: HashSet<u32> = going.iter().copied().collect();
-        let part = |g: &Group| {
-            let (mut go, mut stay) = (Vec::new(), Vec::new());
-            for &i in &g.ids {
-                match tree.up(i).find(|a| going.contains(a)) {
-                    Some(with) => go.push(with),
-                    None => stay.push(i),
-                }
+    /// Of how many groups no file would be left, and those of which some go and others stay. Files also go with a folder
+    /// they lie in.
+    pub fn touched(&self, tree: &Tree, going: &[u32]) -> (usize, Vec<Group>) {
+        let (mut lost, mut parted) = (0, Vec::new());
+        if self.all().next().is_none() {
+            return (lost, parted);
+        }
+        // Marked from above, as a window waits for this: there are far more files in groups than such that go, and from
+        // each it would be a long way up.
+        let mut goes = vec![false; tree.len()];
+        going.iter().flat_map(|&i| tree.below(i)).for_each(|i| goes[i as usize] = true);
+        for g in self.all() {
+            match g.ids.iter().filter(|&&i| goes[i as usize]).count() {
+                0 => {}
+                n if n == g.ids.len() => lost += 1,
+                _ => parted.push(g.clone()),
             }
-            (go, stay)
-        };
-        self.all().map(part).filter(|(go, stay)| !go.is_empty() && !stay.is_empty()).collect()
+        }
+        (lost, parted)
     }
 
     /// Takes in what a search found, also when entries went or were read again since it began. Of files it does not name,
@@ -525,7 +524,8 @@ mod tests {
         let mut tree = files(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
         let mut known = Known::default();
         let group = |ids: &[u32]| vec![Group { size: 5, ids: ids.into() }];
-        let lost = |k: &Known, tree: &Tree| [&[1][..], &[1, 2], &[1, 2, 3], &[3, 4]].map(|going| k.lost(tree, going));
+        let lost =
+            |k: &Known, tree: &Tree| [&[1][..], &[1, 2], &[1, 2, 3], &[3, 4]].map(|going| k.touched(tree, going).0);
         assert_eq!(lost(&known, &tree), [0; 4]);
         for (found, want) in [
             (group(&[1, 2, 3]), [0, 0, 1, 0]),
@@ -549,7 +549,7 @@ mod tests {
         assert!(tree.replace(0, files(&[("d", 2), ("a", 1)])));
         known.read_again(&tree);
         let [a, d] = ["a", "d"].map(|name| tree.find(&[PathBuf::from("X:/").join(name)])[0].unwrap());
-        assert_eq!([known.lost(&tree, &[a]), known.lost(&tree, &[d])], [1, 0]);
+        assert_eq!([known.touched(&tree, &[a]).0, known.touched(&tree, &[d]).0], [1, 0]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use files::Way;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -164,10 +164,33 @@ type Asking = mpsc::Receiver<Question>;
 
 struct Deleting {
     way: Way,
-    /// The entries by their paths.
+    /// The entries by their paths. None as long as `check` goes on.
     ids: HashMap<PathBuf, u32>,
     at: usize,
+    of: usize,
     /// What the program was not even told to delete, and why.
+    held: Vec<(String, PathBuf)>,
+    /// Goes on before the program is told anything.
+    check: Option<Check>,
+}
+
+/// Looking at the copies that stay. Whoever drops it does not want to know any more.
+struct Check {
+    rx: mpsc::Receiver<Checked>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+/// What may go, with its paths, and what must stay after all, and why.
+#[derive(Default)]
+struct Checked {
+    paths: Vec<PathBuf>,
+    ids: Vec<u32>,
     held: Vec<(String, PathBuf)>,
 }
 
@@ -229,6 +252,8 @@ pub struct Session {
     question: Option<Question>,
     asking: Option<Asking>,
     deleting: Option<Deleting>,
+    /// What `go_ahead` gives.
+    due: Option<Action>,
     /// The last one at the end.
     binned: Vec<Binned>,
     /// What is being brought back.
@@ -251,8 +276,8 @@ pub struct Session {
 
 /// So long the tree is waited for before it is copied.
 const PATIENCE: Duration = Duration::from_secs(1);
-/// So long a yes waits for what the drives say about the copies that stay. A server that is gone does not answer.
-const LOOK: Duration = Duration::from_secs(3);
+/// So long the drives have to say what became of the copies that stay. A server that is gone does not answer.
+const LOOK: Duration = Duration::from_secs(10);
 
 impl Session {
     /// Reads nothing yet, not even which drives there are. `wake` is called from other threads when there may be `news`.
@@ -277,6 +302,7 @@ impl Session {
             question: None,
             asking: None,
             deleting: None,
+            due: None,
             binned: Vec::new(),
             back: None,
             changes: Vec::new(),
@@ -365,10 +391,10 @@ impl Session {
 
     /// While something is being deleted: the way, how many are done and how many there are.
     pub fn deleting(&self) -> Option<(Way, usize, usize)> {
-        self.deleting.as_ref().map(|d| (d.way, d.at, d.ids.len()))
+        self.deleting.as_ref().map(|d| (d.way, d.at, d.of))
     }
 
-    /// The entries that are being deleted, by the paths in [`Action::Delete`].
+    /// The entries that are being deleted, by the paths in [`Action::Delete`]. None before there is one.
     pub fn going(&self) -> impl Iterator<Item = (&Path, u32)> {
         self.deleting.iter().flat_map(|d| d.ids.iter().map(|(path, &id)| (&**path, id)))
     }
@@ -376,7 +402,7 @@ impl Session {
     /// The program is so far with [`Action::Delete`].
     pub fn deleted_so_far(&mut self, at: usize) {
         if let Some(d) = &mut self.deleting {
-            d.at = at.min(d.ids.len());
+            d.at = at.min(d.of);
         }
     }
 
@@ -656,11 +682,13 @@ impl Session {
     /// would be lost than the question says, the yes does not count: the question stays, and now says so.
     ///
     /// Of duplicates that go, a copy that stays is looked at once more. When there is none any more with the size and time
-    /// it was read with, they are left out, which the report of `News::Deleted` says.
+    /// it was read with, they are left out, which the report of `News::Deleted` says. As drives may take long to answer,
+    /// that happens on a thread of its own: then there is nothing here yet, `deleting` says that it goes on, and
+    /// [`Session::go_ahead`] gives the `Action::Delete`.
     pub fn answer(&mut self, yes: bool) -> Option<Action> {
         let mut q = self.question.take().filter(|q| yes && !q.ids.is_empty())?;
         let tree = self.tree.as_ref()?;
-        let lost = self.known.lost(tree, &q.ids);
+        let (lost, parted) = self.known.touched(tree, &q.ids);
         if lost > q.lost {
             q.lost = lost;
             self.question = Some(q);
@@ -668,59 +696,71 @@ impl Session {
         }
         // a folder may have been read again meanwhile
         let there: Vec<u32> = q.ids.into_iter().filter(|&i| !tree.node(i).is(GONE)).collect();
-        let why = self.last_copies(tree, &there);
-        let (held, there): (Vec<u32>, Vec<u32>) = there.into_iter().partition(|i| why.contains_key(i));
-        let held = held.iter().map(|i| (why[i].clone(), tree.path_of(*i))).collect::<Vec<_>>();
-        let paths: Vec<PathBuf> = there.iter().map(|&i| tree.path_of(i)).collect();
-        if paths.is_empty() {
-            if !held.is_empty() {
-                self.news.push(News::Deleted(Report { done: String::new(), problems: held }));
-                (self.wake)();
+        let mut deleting =
+            Deleting { way: q.way, ids: HashMap::new(), at: 0, of: there.len(), held: Vec::new(), check: None };
+        if parted.is_empty() || self.invented.is_some() {
+            let paths = there.iter().map(|&i| tree.path_of(i)).collect();
+            self.deleting = Some(deleting);
+            return self.checked(Checked { paths, ids: there, ..Default::default() });
+        }
+        let (tree, stop) = (tree.clone(), Arc::new(AtomicBool::new(false)));
+        let stopped = stop.clone();
+        let rx = background::run(move || last_copies(tree, there, &parted, stopped), self.waker());
+        deleting.check = Some(Check { rx, stop });
+        self.deleting = Some(deleting);
+        None
+    }
+
+    /// `Action::Delete` for the program, once a yes that had to wait is through. To be asked after each [`Session::news`].
+    pub fn go_ahead(&mut self) -> Option<Action> {
+        self.due.take()
+    }
+
+    /// The person does not want to delete any more. `Action::StopDelete` for the program, if it was told to delete already;
+    /// otherwise that was all, and `News::Deleted` comes with an empty report.
+    pub fn stop_delete(&mut self) -> Option<Action> {
+        let deleting = self.deleting.as_ref()?;
+        if deleting.check.is_none() && self.due.is_none() {
+            return Some(Action::StopDelete);
+        }
+        (self.deleting, self.due) = (None, None);
+        self.news.push(News::Deleted(Report::default()));
+        (self.wake)();
+        None
+    }
+
+    /// Now it is clear what may go.
+    fn checked(&mut self, c: Checked) -> Option<Action> {
+        let deleting = self.deleting.as_mut()?;
+        (deleting.of, deleting.held) = (c.paths.len(), c.held);
+        if c.paths.is_empty() {
+            let problems = self.deleting.take().map_or(Vec::new(), |d| d.held);
+            if !problems.is_empty() {
+                self.news.push(News::Deleted(Report { done: String::new(), problems }));
             }
             return None;
         }
-        let ids = paths.iter().cloned().zip(there).collect();
-        self.deleting = Some(Deleting { way: q.way, ids, at: 0, held });
-        Some(Action::Delete { paths, way: q.way })
+        deleting.ids = c.paths.iter().cloned().zip(c.ids).collect();
+        Some(Action::Delete { paths: c.paths, way: deleting.way })
     }
 
-    /// Those of `going` that must stay after all, and why: with them would go the last file with its content, as the copy
-    /// that was to stay is gone or was changed since.
-    fn last_copies(&self, tree: &Tree, going: &[u32]) -> HashMap<u32, String> {
-        let parted = self.known.parted(tree, going);
-        if parted.is_empty() || self.invented.is_some() {
-            return HashMap::new();
+    fn has_checked(&mut self) {
+        let answer = self.deleting.as_mut().and_then(|d| answer_of(&mut d.check, |check| &check.rx));
+        match answer {
+            None => {}
+            Some((Some(checked), _)) => self.due = self.checked(checked),
+            // without having looked nothing goes
+            Some((None, _)) => {
+                self.deleting = None;
+                self.failed(t("Das Löschen lässt sich nicht vorbereiten", "Deleting cannot be prepared"));
+            }
         }
-        let copy = |&i: &u32| {
-            let n = tree.node(i);
-            Copy { path: tree.path_of(i), size: n.size, mtime: n.mtime }
-        };
-        let copies: Vec<Vec<Copy>> = parted.iter().map(|(_, stay)| stay.iter().map(copy).collect()).collect();
-        let look = move || files::map(&copies, &|group| group.iter().any(Copy::is_as_before));
-        // one that nobody can say anything about is none
-        let there = background::run(look, || {}).recv_timeout(LOOK).ok();
-        let mut why = HashMap::new();
-        for (at, (go, stay)) in parted.iter().enumerate() {
-            let what = match there.as_ref().map(|there| there[at]) {
-                Some(true) => continue,
-                Some(false) => t(
-                    "Die Kopie, die bleiben soll, fehlt oder wurde geändert. Bitte neu einlesen:",
-                    "The copy that was to stay is missing or was changed. Please read again:",
-                ),
-                None => t(
-                    "Die Kopie, die bleiben soll, ließ sich nicht prüfen:",
-                    "The copy that was to stay could not be checked:",
-                ),
-            };
-            let said = format!("{what} {}", tree.path_of(stay[0]).display());
-            go.iter().for_each(|&i| _ = why.entry(i).or_insert_with(|| said.clone()));
-        }
-        why
     }
 
     /// What became of [`Action::Delete`]. Paths that are not among these count as not touched.
     pub fn deleted(&mut self, outcomes: Vec<Outcome>) {
-        if self.deleting.is_some() {
+        if let Some(deleting) = &mut self.deleting {
+            deleting.check = None;
             self.changes.push(Change::Deleted(outcomes));
             (self.wake)();
         }
@@ -864,6 +904,7 @@ impl Session {
                 self.failed(t("Das Löschen lässt sich nicht vorbereiten", "Deleting cannot be prepared"))
             }
         }
+        self.has_checked();
         match answer_of(&mut self.dups, |dups| &dups.0.rx) {
             None => {}
             Some((Some(groups), (_, folder))) => {
@@ -1003,8 +1044,62 @@ fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, known: &dups::K
             q.kept = q.kept.saturating_add(n.alloc);
         }
     }
-    q.lost = known.lost(tree, &q.ids);
+    q.lost = known.touched(tree, &q.ids).0;
     q
+}
+
+/// Divides `going`: with some of them would go the last file with its content, as the copy that was to stay is gone or was
+/// changed since. `parted` are the groups of which some go and others stay.
+fn last_copies(tree: Arc<Tree>, going: Vec<u32>, parted: &[dups::Group], stop: Arc<AtomicBool>) -> Checked {
+    let entries: HashSet<u32> = going.iter().copied().collect();
+    let copy = |i: u32| {
+        let n = tree.node(i);
+        Copy { path: tree.path_of(i), size: n.size, mtime: n.mtime }
+    };
+    // for each group the entries its files go with, and the copies that stay
+    let (mut go, mut stay): (Vec<Vec<u32>>, Vec<Vec<Copy>>) = (Vec::new(), Vec::new());
+    for g in parted {
+        let with: Vec<Option<u32>> = g.ids.iter().map(|&i| tree.up(i).find(|a| entries.contains(a))).collect();
+        stay.push(g.ids.iter().zip(&with).filter(|(_, with)| with.is_none()).map(|(&i, _)| copy(i)).collect());
+        go.push(with.into_iter().flatten().collect());
+    }
+    let paths: Vec<PathBuf> = going.iter().map(|&i| tree.path_of(i)).collect();
+    // whoever wants to change it need not wait for the drives
+    drop(tree);
+    let stay = Arc::new(stay);
+    let (copies, stopped) = (stay.clone(), stop.clone());
+    let is_there = move |group: &Vec<Copy>| !stopped.load(Relaxed) && group.iter().any(Copy::is_as_before);
+    let there = background::run(move || files::map(&copies, &is_there), || {}).recv_timeout(LOOK).ok();
+    // nobody waits for the rest any more
+    stop.store(true, Relaxed);
+    let mut why = HashMap::new();
+    for (at, (go, stay)) in go.iter().zip(&*stay).enumerate() {
+        let what = match there.as_ref().map(|there| there[at]) {
+            Some(true) => continue,
+            Some(false) => t(
+                "Die Kopie, die bleiben soll, fehlt oder wurde geändert. Bitte neu einlesen:",
+                "The copy that was to stay is missing or was changed. Please read again:",
+            ),
+            // one that nobody can say anything about is none
+            None => t(
+                "Die Kopie, die bleiben soll, ließ sich nicht prüfen:",
+                "The copy that was to stay could not be checked:",
+            ),
+        };
+        let said = format!("{what} {}", stay.first().map_or(Path::new(""), |copy| &copy.path).display());
+        go.iter().for_each(|&i| _ = why.entry(i).or_insert_with(|| said.clone()));
+    }
+    let mut checked = Checked::default();
+    for (id, path) in going.into_iter().zip(paths) {
+        match why.remove(&id) {
+            Some(why) => checked.held.push((why, path)),
+            None => {
+                checked.paths.push(path);
+                checked.ids.push(id);
+            }
+        }
+    }
+    checked
 }
 
 /// "1,2 GB (3) gelöscht."
@@ -1044,6 +1139,19 @@ mod tests {
             all.extend(s.news());
         }
         all
+    }
+
+    /// Says yes, and waits until it is clear what may go. Also what else happened until then.
+    fn yes(s: &mut Session) -> (Option<Action>, Vec<News>) {
+        let (since, mut action, mut all) = (Instant::now(), s.answer(true), Vec::new());
+        while action.is_none() && s.deleting().is_some() {
+            assert!(since.elapsed().as_secs() < 20);
+            std::thread::sleep(Duration::from_millis(1));
+            all.extend(s.news());
+            action = s.go_ahead();
+        }
+        all.extend(s.news());
+        (action, all)
     }
 
     fn write(path: PathBuf, bytes: usize) {
@@ -1148,7 +1256,7 @@ mod tests {
         let ids = find(&s, &["a"]);
         s.ask(ids, Way::ForGood);
         settle(&mut s);
-        s.answer(true);
+        yes(&mut s);
         s.deleted(vec![Outcome { path: dir.join("a"), left: Left::Nothing, why: None }]);
         settle(&mut s);
         assert_eq!(s.groups().unwrap().len(), 1);
@@ -1171,10 +1279,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
             s.news();
         }
-        let mut going = s.answer(true);
+        let mut going = yes(s).0;
         // a search may have ended since the question was made
         if going.is_none() {
-            going = s.answer(true);
+            going = yes(s).0;
         }
         let Some(Action::Delete { paths, .. }) = going else { panic!() };
         assert!(s.going().count() == paths.len());
@@ -1234,7 +1342,7 @@ mod tests {
                     |s, dir| {
                         s.ask(vec![id(s, dir, "eins/a"), id(s, dir, "c")], Way::ForGood);
                         settle(s);
-                        s.answer(true).unwrap();
+                        yes(s).0.unwrap();
                         s.deleted(Vec::new());
                     },
                     settled,
@@ -1246,7 +1354,7 @@ mod tests {
                     |s, dir| {
                         s.ask(vec![id(s, dir, "eins")], Way::ForGood);
                         settle(s);
-                        s.answer(true).unwrap();
+                        yes(s).0.unwrap();
                         s.deleted(vec![Outcome { path: dir.join("eins"), left: Left::Some, why: Some("x".into()) }]);
                     },
                     settled,
@@ -1614,7 +1722,8 @@ mod tests {
             settle(&mut s);
             assert_eq!(s.question().unwrap().lost, 0, "{what}");
             step(&dir);
-            let Some(Action::Delete { mut paths, .. }) = s.answer(true) else { panic!("{what}") };
+            let Some(Action::Delete { mut paths, .. }) = yes(&mut s).0 else { panic!("{what}") };
+            assert_eq!(s.deleting().unwrap().2, paths.len(), "{what}");
             paths.sort();
             let goes = names.iter().filter(|n| !kept.contains(n)).chain(&["allein"]);
             let mut goes: Vec<PathBuf> = goes.map(|n| dir.join(n)).collect();
@@ -1631,10 +1740,106 @@ mod tests {
             if !kept.is_empty() {
                 s.ask(ids[..names.len()].to_vec(), Way::ForGood);
                 settle(&mut s);
-                assert!(s.answer(true).is_none() && !s.is_busy());
-                assert!(matches!(&s.news()[..], [News::Deleted(r)] if r.problems.len() == kept.len()), "{what}");
+                let (action, news) = yes(&mut s);
+                assert!(action.is_none() && !s.is_busy());
+                assert!(matches!(&news[..], [News::Deleted(r)] if r.problems.len() == kept.len()), "{what}");
             }
         }
+    }
+
+    /// Three copies of which one is to go, and the question about it.
+    fn asked_about_a_copy(dir: &Path) -> Session {
+        copies(dir);
+        let mut s = session("");
+        s.read(dir);
+        settle(&mut s);
+        s.find_dups(1);
+        settle(&mut s);
+        s.ask(vec![id(&s, dir, "eins/a")], Way::ForGood);
+        settle(&mut s);
+        s
+    }
+
+    /// A drive that does not answer holds nobody up: the look at the copies goes on elsewhere, and until it is over nothing
+    /// is deleted. It can be ended, and it may break off.
+    #[test]
+    fn nothing_goes_while_the_copies_are_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        let mut s = asked_about_a_copy(&dir);
+        let again = s.question.clone();
+        assert_eq!(s.answer(true), None);
+        assert_eq!(s.deleting(), Some((Way::ForGood, 0, 1)));
+
+        // instead of a drive that is gone
+        let (drive, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        s.deleting.as_mut().unwrap().check = Some(Check { rx, stop: stop.clone() });
+        for _ in 0..3 {
+            assert!(s.news().is_empty() && s.go_ahead().is_none() && s.is_busy());
+        }
+        assert_eq!(s.stop_delete(), None);
+        assert!(!s.is_busy() && stop.load(Relaxed), "the drive is asked no more");
+        assert!(matches!(&s.news()[..], [News::Deleted(r)] if *r == Report::default()));
+        assert!(drive.send(Checked::default()).is_err() && s.go_ahead().is_none());
+
+        // also when it is through, but the program does not know yet
+        s.question = again.clone();
+        assert_eq!(s.answer(true), None);
+        while s.due.is_none() {
+            assert!(s.news().is_empty());
+        }
+        assert!(s.stop_delete().is_none() && s.go_ahead().is_none() && !s.is_busy());
+        s.news();
+
+        // after that it is up to the program
+        s.question = again.clone();
+        assert!(yes(&mut s).0.is_some());
+        assert_eq!(s.stop_delete(), Some(Action::StopDelete));
+        assert!(s.is_busy());
+        s.deleted(Vec::new());
+        settle(&mut s);
+
+        s.question = again;
+        assert_eq!(s.answer(true), None);
+        let rx = background::run(|| panic!("on purpose"), || {});
+        s.deleting.as_mut().unwrap().check = Some(Check { rx, stop });
+        assert!(matches!(settle(&mut s)[..], [News::Failed(..)]));
+        assert!(!s.is_busy() && s.go_ahead().is_none() && s.stop_delete().is_none());
+        assert!(dir.join("eins/a").exists());
+    }
+
+    /// What has nothing to do with duplicates need not wait, and neither does a last copy that the person gives up.
+    #[test]
+    fn only_duplicates_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        write(dir.join("allein"), 99);
+        let mut s = asked_about_a_copy(&dir);
+        for names in [&["allein"][..], &["eins/a", "zwei/b", "c"]] {
+            s.ask(names.iter().map(|name| id(&s, &dir, name)).collect(), Way::ForGood);
+            settle(&mut s);
+            assert!(matches!(s.answer(true), Some(Action::Delete { .. })), "{names:?}");
+            s.deleted(Vec::new());
+            settle(&mut s);
+        }
+    }
+
+    /// A copy is changed after the yes, but before anything is deleted.
+    #[test]
+    fn the_look_is_the_last_thing_before_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        let s = asked_about_a_copy(&dir);
+        let tree = s.tree().unwrap().clone();
+        let going = vec![id(&s, &dir, "eins/a")];
+        let (lost, parted) = s.known.touched(&tree, &going);
+        assert_eq!((lost, parted.len()), (0, 1));
+        let look = || last_copies(tree.clone(), going.clone(), &parted, Arc::default());
+        assert_eq!((look().paths, look().held), (vec![dir.join("eins/a")], vec![]));
+        ["zwei/b", "c"].iter().for_each(|f| write(dir.join(f), 7));
+        let after = look();
+        assert!(after.paths.is_empty() && after.ids.is_empty() && after.held[0].1 == dir.join("eins/a"));
     }
 
     /// A program names a file, and nothing was read before.
