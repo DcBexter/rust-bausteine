@@ -198,8 +198,9 @@ impl Said {
                 _ => {}
             }
         }
-        // What has content of its own is no link, and for the rest the attributes may be enough: files that a cloud has
-        // fetched back need no read for each of them. The tag may be that of a file compressed by Windows as well.
+        // What has content of its own is no link, and what is not on this computer says so in its attributes: files that
+        // are only in a cloud need no read for each of them. For all others the tag has to be read, it may also be that of
+        // a file compressed by Windows.
         let plain = said.attributes & !FILE_ATTRIBUTE_REPARSE_POINT;
         if said.outside.is_some() && said.size > Some(0) && marks(plain, None) == CLOUD {
             (said.attributes, said.outside) = (plain, None);
