@@ -61,38 +61,71 @@ pub fn drives() -> Vec<Drive> {
 /// `measure` and `walk` stay on one drive: with `/home` on a drive of its own, `/` does not include it.
 #[cfg(target_os = "linux")]
 pub fn drives() -> Vec<Drive> {
-    mounts(&std::fs::read("/proc/self/mounts").unwrap_or_default())
+    of_mounts(mounts().unwrap_or_default())
+}
+
+/// Something that is mounted, a drive or not.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub dir: PathBuf,
+    /// The device, or what stands for it.
+    pub source: String,
+    /// The file system.
+    pub system: String,
 }
 
 #[cfg(target_os = "linux")]
-fn mounts(table: &[u8]) -> Vec<Drive> {
-    use std::os::unix::ffi::OsStringExt;
-    let mut found = vec![Drive { root: "/".into(), kind: Kind::Fixed }];
-    for line in table.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b' ');
-        let (Some(source), Some(root), Some(system)) = (fields.next(), fields.next(), fields.next()) else { continue };
-        let root = PathBuf::from(std::ffi::OsString::from_vec(unescape(root)));
-        let kind = match system {
-            b"nfs" | b"nfs4" | b"cifs" | b"smb3" | b"ceph" | b"9p" | b"fuse.sshfs" | b"fuse.rclone" => Kind::Network,
-            b"squashfs" | b"iso9660" | b"udf" | b"erofs" => continue,
-            _ if !source.starts_with(b"/dev/") && system != b"zfs" => continue,
-            _ if root.starts_with("/media") || root.starts_with("/run/media") => Kind::Removable,
-            _ => Kind::Fixed,
-        };
-        // Containers mount single files.
-        if kind == Kind::Network || root.is_dir() {
-            found.push(Drive { root, kind });
-        }
+impl Mount {
+    /// It is on another computer. Asking about it may take long.
+    pub fn is_network(&self) -> bool {
+        const NETWORK: [&str; 9] = ["nfs", "nfs4", "cifs", "smb3", "ceph", "9p", "davfs", "fuse.sshfs", "fuse.rclone"];
+        NETWORK.contains(&&*self.system)
     }
-    // Of drives mounted over each other only the last one is seen.
+}
+
+/// All that is mounted, or `None` when that cannot be found out. Of what is mounted over each other only the last is in it.
+#[cfg(target_os = "linux")]
+pub fn mounts() -> Option<Vec<Mount>> {
+    std::fs::read("/proc/self/mountinfo").ok().map(|table| parse(&table))
+}
+
+/// Names of folders may be any bytes, not only text.
+#[cfg(target_os = "linux")]
+fn parse(mountinfo: &[u8]) -> Vec<Mount> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut found: Vec<Mount> = Vec::new();
+    for line in mountinfo.split(|&b| b == b'\n') {
+        // id parent major:minor root folder options [more] - system source options
+        let mut words = line.split(|&b| b == b' ');
+        let dir = words.nth(4);
+        let mut tail = words.skip_while(|w| *w != b"-").skip(1);
+        let (Some(dir), Some(system), Some(source)) = (dir, tail.next(), tail.next()) else { continue };
+        let dir = PathBuf::from(std::ffi::OsString::from_vec(unescape(dir)));
+        found.retain(|m| m.dir != dir);
+        let text = |word| String::from_utf8_lossy(&unescape(word)).into_owned();
+        found.push(Mount { dir, source: text(source), system: text(system) });
+    }
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn of_mounts(mounts: Vec<Mount>) -> Vec<Drive> {
+    let kind = |m: &Mount| match &*m.system {
+        _ if m.is_network() => Some(Kind::Network),
+        "squashfs" | "iso9660" | "udf" | "erofs" => None,
+        system if !m.source.starts_with("/dev/") && system != "zfs" => None,
+        _ if m.dir.starts_with("/media") || m.dir.starts_with("/run/media") => Some(Kind::Removable),
+        _ => Some(Kind::Fixed),
+    };
+    let drives = mounts.into_iter().filter_map(|m| Some(Drive { kind: kind(&m)?, root: m.dir }));
+    // Containers mount single files.
+    let mut found: Vec<Drive> = drives.filter(|d| d.kind == Kind::Network || d.root.is_dir()).collect();
+    // The root is there whatever it lies on.
+    if found.iter().all(|d| d.root != std::path::Path::new("/")) {
+        found.push(Drive { root: "/".into(), kind: Kind::Fixed });
+    }
     found.sort_by(|a, b| a.root.cmp(&b.root));
-    found.dedup_by(|later, kept| {
-        let same = later.root == kept.root;
-        if same {
-            kept.kind = later.kind;
-        }
-        same
-    });
     found
 }
 
@@ -120,10 +153,35 @@ mod tests {
 
     #[test]
     fn mount_table() {
-        let table = b"/dev/sda2 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /tm\\160 vfat rw 0 0\n\
-            tmpfs /run tmpfs rw 0 0\nnas:/x /mnt/my\\040nas nfs4 rw 0 0\n/dev/loop3 /usr squashfs ro 0 0\nbroken\n";
+        let table = b"22 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n24 22 0:5 / /proc rw - proc proc rw\n\
+            25 22 8:1 / /tm\\160 rw - vfat /dev/sda1 rw\n26 22 0:6 / /run rw - tmpfs tmpfs rw\n\
+            27 22 0:50 / /mnt/my\\040nas rw - nfs4 nas:/x rw\n28 22 7:0 / /usr ro - squashfs /dev/loop3 ro\nbroken\n";
         let of = |root: &str, kind| Drive { root: root.into(), kind };
-        assert_eq!(mounts(table), [of("/", Kind::Fixed), of("/mnt/my nas", Kind::Network), of("/tmp", Kind::Fixed)]);
+        let drives = of_mounts(parse(table));
+        assert_eq!(drives, [of("/", Kind::Fixed), of("/mnt/my nas", Kind::Network), of("/tmp", Kind::Fixed)]);
         assert_eq!(unescape(b"a\\0"), b"a\\0");
+        // what is mounted over another drive hides it
+        let over = [&table[..], b"29 25 0:51 / /tmp rw - tmpfs tmpfs rw\n"].concat();
+        assert_eq!(of_mounts(parse(&over)), [of("/", Kind::Fixed), of("/mnt/my nas", Kind::Network)]);
+        assert_eq!(of_mounts(Vec::new()), [of("/", Kind::Fixed)]);
+    }
+
+    /// Whoever asks, the same drives are on the network.
+    #[test]
+    fn on_another_computer() {
+        for system in ["nfs", "nfs4", "cifs", "smb3", "ceph", "9p", "davfs", "fuse.sshfs", "fuse.rclone"] {
+            let table = format!("27 22 0:50 / /mnt/x rw - {system} far:/x rw\n");
+            let mounts = parse(table.as_bytes());
+            assert!(mounts[0].is_network(), "{system}");
+            assert_eq!(of_mounts(mounts)[1].kind, Kind::Network, "{system}");
+        }
+        assert!(!parse(b"22 1 8:2 / / rw - ext4 /dev/sda2 rw")[0].is_network());
+    }
+
+    #[test]
+    fn a_mount_whose_name_is_no_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"/mnt/\xFF a");
+        assert_eq!(parse(b"23 22 8:3 / /mnt/\xFF\\040a rw - vfat /dev/sdb1 rw\n")[0].dir, odd);
     }
 }

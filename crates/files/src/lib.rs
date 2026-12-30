@@ -24,6 +24,8 @@ mod sys;
 pub mod tree;
 
 pub use drives::{Drive, Kind, drives};
+#[cfg(target_os = "linux")]
+pub use drives::{Mount, mounts};
 pub use pool::map;
 pub use remove::{Gone, Place, Skip, Stays, Way, Why, remove};
 
