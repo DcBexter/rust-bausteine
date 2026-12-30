@@ -34,6 +34,7 @@
 
 - `look`: `name_dialog` nennt dem Bildschirmleser die Überschrift eines eigenen `egui::Modal`. `dialog` macht das selbst.
 - `files`: `marks` (Windows) erkennt Verknüpfungen und Cloud-Dateien aus Attributen und Kennung. `mounts` und `Mount::is_network` (Linux) lesen die Mount-Tabelle, `space` benutzt sie mit.
-- `space`: `search::By::Folder` sortiert nach dem Ordner. Vor `Action::Delete` prüft die Sitzung die bleibenden Kopien, `News::Deleted` nennt den Grund, wenn etwas deshalb bleibt.
+- **Umstellen, `space`:** Sind Duplikate betroffen, kommt `Action::Delete` erst nach einer Prüfung im Hintergrund, und zwar von `Session::go_ahead`. `Session::stop_delete` bricht ab. Wer eine eigene Ansicht auf `Session` hat, fragt `go_ahead` nach jedem `news`. `News::Deleted` nennt den Grund, wenn etwas bleibt. `search::By` kennt neu `Folder`.
+- **Umstellen, `space-terminal`:** `actions()` auch nach jedem `draw` abholen, nicht nur nach einer Taste. Sonst beginnt das Löschen von Duplikaten erst mit der nächsten Taste.
 - `space-terminal`: Die Tasten `t` und `T` gehören jetzt der Ansicht.
 - Ablauf: `neuerungen_mergen.py` mergt nur noch mit `--mergen`. Die Programme fürs Release entstehen ohne Zwischenspeicher.
