@@ -24,10 +24,12 @@ use space::{Action, Question, Way};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// egui only draws the edge of a panel stronger under the mouse, not when the keyboard is at it.
-fn show_focus(ui: &Ui, panel: &str, edge: [Pos2; 2]) {
+/// egui only draws the edge of a panel stronger under the mouse, not when the keyboard is at it, and calls every one
+/// "Resize panel".
+fn name_edge(ui: &Ui, panel: &str, name: &str, edge: [Pos2; 2]) {
     // as egui names what it drags there
     let id = ui.scope_id().with_salt(IdSalt::new(panel)).with("__resize");
+    ui.ctx().accesskit_node_builder(id, |node| node.set_label(name));
     if ui.memory(|m| m.has_focus(id)) {
         ui.painter().line_segment(edge, Stroke::new(2.0, pal(ui).accent));
     }
@@ -59,14 +61,16 @@ impl View {
             let p = Panel::bottom("space map").resizable(true).default_size(high * 0.4);
             let p = p.size_range(90.0..=(high - 150.0).max(91.0));
             let r = p.frame(frame(ui, step::S, step::XS)).show(ui, |ui| self.map(ui, &tree)).response.rect;
-            show_focus(ui, "space map", [r.left_top(), r.right_top()]);
+            let name = t("Größe der Kachelkarte", "Size of the tile map");
+            name_edge(ui, "space map", name, [r.left_top(), r.right_top()]);
         }
         self.type_list = None;
         if self.settings.types && self.room.0 {
             let p = Panel::right("space types").resizable(true).default_size((wide * 0.28).min(370.0));
             let p = p.size_range(200.0..=(wide * 0.45).max(201.0));
             let r = p.frame(frame(ui, step::S, step::XS)).show(ui, |ui| self.types(ui, &tree)).response.rect;
-            show_focus(ui, "space types", [r.left_top(), r.left_bottom()]);
+            let name = t("Breite der Dateitypen", "Width of the file types");
+            name_edge(ui, "space types", name, [r.left_top(), r.left_bottom()]);
         }
         CentralPanel::default().frame(frame(ui, step::S, step::XS)).show(ui, |ui| {
             self.tabs(ui, &tree);

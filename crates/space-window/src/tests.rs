@@ -727,6 +727,10 @@ fn the_line_between_two_parts_shows_the_keyboard() {
     let line = egui::Stroke::new(2.0, egui_look::pal_of(rig.ctx.theme()).accent);
     let lines: Vec<Rect> = rig.get_all_by_role(Role::Splitter).map(|line| line.rect()).collect();
     assert_eq!(lines.len(), 2);
+    // egui calls each of them "Resize panel"
+    for name in ["Größe der Kachelkarte", "Breite der Dateitypen"] {
+        rig.get_by_role_and_label(Role::Splitter, name);
+    }
     for (at, place) in lines.into_iter().enumerate() {
         let marked = |rig: &Rig| {
             let on = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { points, stroke } if *stroke == line && points.iter().all(|p| place.expand(1.0).contains(*p)));
@@ -1101,10 +1105,6 @@ fn names_cannot_deceive() {
     check(&rig, "b.\u{FFFD}jpg ist wieder da.");
 }
 
-/// Work on another thread may end without an answer. That is said, and the page goes on.
-#[test]
-fn a_crash_in_the_background_is_no_endless_wait() {
-    let mut rig = shown(sample(), vec2(1000.0, 700.0));
 /// A yes to duplicates first looks at the copies that stay, which is not deleting yet. When it is ended, that is said.
 #[test]
 fn looking_at_the_copies_is_not_called_deleting() {
@@ -1146,6 +1146,10 @@ fn a_long_report_says_how_much_is_left_out() {
     assert_eq!((lines.len(), &*lines[199], &*lines[200]), (201, "Grund 99", "… und weitere: 49.900"));
 }
 
+/// Work on another thread may end without an answer. That is said, and the page goes on.
+#[test]
+fn a_crash_in_the_background_is_no_endless_wait() {
+    let mut rig = shown(sample(), vec2(1000.0, 700.0));
     let ctx = rig.ctx.clone();
     rig.state_mut().view.tab = Tab::Files;
     until(&mut rig, |v| v.files.hits.found == 43);
