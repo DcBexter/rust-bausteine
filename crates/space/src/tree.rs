@@ -360,15 +360,29 @@ impl Tree {
     /// the way from there. Nothing for what is not there any more.
     pub(crate) fn successors(&self, ids: impl Iterator<Item = u32>) -> HashMap<u32, u32> {
         let mut names: HashMap<u32, HashMap<&[u8], u32>> = HashMap::new();
+        // what stands for the folders on the way, which many files have in common
+        let mut folders: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut went = Vec::new();
         let mut one = |id: u32| {
-            let went: Vec<u32> = self.up(id).take_while(|&i| self.node(i).is(GONE)).collect();
-            let from = self.node(*went.last()?).parent;
-            let now = went.iter().rev().try_fold(from, |dir, &i| {
-                let list = names
-                    .entry(dir)
-                    .or_insert_with(|| self.kids(dir).iter().map(|&k| (self.name_bytes(k), k)).collect());
-                list.get(self.name_bytes(i)).copied()
-            });
+            let known = |i: &u32| !self.node(*i).is(GONE) || folders.contains_key(i);
+            let from = self.up(id).find(|i| {
+                known(i) || {
+                    went.push(*i);
+                    false
+                }
+            })?;
+            let mut now = folders.get(&from).copied().unwrap_or(Some(from));
+            for i in went.drain(..).rev() {
+                now = now.and_then(|dir| {
+                    let list = names
+                        .entry(dir)
+                        .or_insert_with(|| self.kids(dir).iter().map(|&k| (self.name_bytes(k), k)).collect());
+                    list.get(self.name_bytes(i)).copied()
+                });
+                if self.node(i).is_dir() {
+                    folders.insert(i, now);
+                }
+            }
             Some((id, now?))
         };
         ids.filter_map(&mut one).collect()

@@ -246,7 +246,11 @@ fn in_order(groups: &mut [Group]) {
 /// Files of a folder that was read again have new numbers. Those that went or are different by now drop out.
 fn follow(tree: &Tree, groups: &mut [Group]) {
     let went = |i: &u32| tree.node(*i).is(GONE);
-    let now = tree.successors(groups.iter().flat_map(|g| g.ids.iter().copied()).filter(went));
+    let mut all = groups.iter().flat_map(|g| g.ids.iter().copied()).filter(went).peekable();
+    if all.peek().is_none() {
+        return;
+    }
+    let now = tree.successors(all);
     let as_before = |i: u32, new: u32| {
         let (a, b) = (tree.node(i), tree.node(new));
         !b.is_dir() && (a.size, a.mtime) == (b.size, b.mtime)
