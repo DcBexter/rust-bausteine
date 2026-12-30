@@ -686,6 +686,25 @@ fn types_by_keyboard() {
     until(&mut rig, |v| v.tab == Tab::Files && v.files.hits.found == 1);
 }
 
+/// The lines between the list, the map and the types are stops for the Tab key as well.
+#[test]
+fn the_line_between_two_parts_shows_the_keyboard() {
+    let mut rig = shown(sample(), vec2(1280.0, 800.0));
+    let line = egui::Stroke::new(2.0, egui_look::pal_of(rig.ctx.theme()).accent);
+    let lines: Vec<Rect> = rig.get_all_by_role(Role::Splitter).map(|line| line.rect()).collect();
+    assert_eq!(lines.len(), 2);
+    for (at, place) in lines.into_iter().enumerate() {
+        let marked = |rig: &Rig| {
+            let on = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { points, stroke } if *stroke == line && points.iter().all(|p| place.expand(1.0).contains(*p)));
+            rig.output().shapes.iter().any(|s| on(&s.shape))
+        };
+        assert!(!marked(&rig));
+        rig.get_all_by_role(Role::Splitter).nth(at).unwrap().focus();
+        rig.run_steps(2);
+        assert!(marked(&rig), "{place:?}");
+    }
+}
+
 /// One file after the other can go without searching for the place again, and the colours stay with their types.
 #[test]
 fn after_deleting_the_keys_go_on_where_they_were() {
