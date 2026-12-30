@@ -10,7 +10,7 @@ Prüfen, Paketieren und Veröffentlichen stehen hier einmal. Jedes Programm übe
 | [`rust-release.yml`](../.github/workflows/rust-release.yml) | Veröffentlicht als GitHub-Release, wenn es eine neue Version gibt |
 | [`installer/basis.iss`](../installer/basis.iss) | Der gemeinsame Teil des Setups, auch für Updates aus dem Programm heraus. `packaging/windows.iss` im Programm bindet ihn ein. [`test_setup.ps1`](test_setup.ps1) spielt Updates durch. |
 | [`rust-aufraeumen.yml`](../.github/workflows/rust-aufraeumen.yml) | Nimmt nach dem Release die Texte aus `neuerungen` in `NEUERUNGEN.md` auf |
-| [`neuerungen.yml`](../.github/workflows/neuerungen.yml) | Mergt diese Texte alle 15 Minuten in allen Repos mit der GitHub-App, siehe [unten](#neuerungen-nach-dem-release) |
+| [`neuerungen.yml`](../.github/workflows/neuerungen.yml) | Mergt diese Texte in allen Repos mit der GitHub-App, siehe [unten](#neuerungen-nach-dem-release) |
 | [`ablauf/sonar.ps1`](sonar.ps1) | Prüft den Code mit SonarQube auf dem eigenen Rechner, siehe [unten](#sonarqube) |
 | [`audit.yml`](../.github/workflows/audit.yml) | Prüft jede Woche die `Cargo.lock` aller öffentlichen Repos auf bekannte Schwachstellen. Neue Repos sind von selbst dabei, einzutragen ist nichts. |
 | [`rust.json`](../rust.json) | Vorgabe für Renovate: `"extends": ["github>DcBexter/rust-bausteine:rust"]` |
@@ -90,11 +90,14 @@ Die Pflichtprüfung (`ablauf/pruefen`) lehnt einen PR ab, wenn die Art im Titel 
 
 ### Neuerungen nach dem Release
 
-Ist `main` geschützt, schiebt das Release den Branch `neuerungen-<Tag>` hoch und wartet. [`neuerungen.yml`](../.github/workflows/neuerungen.yml) sieht hier alle 15 Minuten in allen öffentlichen Repos nach, in denen die App installiert ist, legt den PR an und mergt ihn, sobald die Pflichtprüfungen grün sind. Es fasst nur den Branch der neuesten Version an und nur, wenn darin nichts als `NEUERUNGEN.md` und die Texte aus `neuerungen` geändert sind. Sofort geht es mit:
+Ist `main` geschützt, schiebt das Release den Branch `neuerungen-<Tag>` hoch und wartet. [`neuerungen.yml`](../.github/workflows/neuerungen.yml) sieht in allen öffentlichen Repos nach, in denen die App installiert ist, legt den PR an und mergt ihn, sobald die Pflichtprüfungen grün sind. Es fasst nur den Branch der neuesten Version an und nur, wenn darin nichts als `NEUERUNGEN.md` und die Texte aus `neuerungen` geändert sind. Gestartet wird es zusammen mit dem Release, es wartet dann, bis der Branch da ist:
 
 ```
-gh workflow run neuerungen.yml -R DcBexter/rust-bausteine
+gh workflow run release.yml -R DcBexter/<Programm> -f veroeffentlichen=true
+gh workflow run neuerungen.yml -R DcBexter/rust-bausteine -f repo=<Programm>
 ```
+
+Wer den zweiten Befehl vergisst, holt ihn ohne `-f repo` nach. Sonst erledigt es irgendwann der Zeitplan, den GitHub oft stundenlang auslässt.
 
 **Schlüssel erneuern:** In der App unter „Private keys“ einen neuen erzeugen und den Inhalt der Datei [hier als Secret](https://github.com/DcBexter/rust-bausteine/settings/secrets/actions) `ABLAUF_APP_KEY` eintragen. Dann `neuerungen.yml` von Hand starten. Ist der Lauf grün, den alten Schlüssel in der App löschen.
 

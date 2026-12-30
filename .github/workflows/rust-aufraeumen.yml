@@ -78,7 +78,7 @@ jobs:
 
           echo "Der direkte Push ging nicht, $MAIN ist geschützt. Also über einen PR"
           git push --force origin "$branch"
-          echo 'Jetzt ist https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml dran, das dauert bis zu einer halben Stunde'
+          echo 'Jetzt ist neuerungen.yml dran. Läuft es noch nicht: gh workflow run neuerungen.yml -R DcBexter/rust-bausteine'
           # Warten, damit nicht schon das nächste Release läuft und diese Texte dann in NEUERUNGEN.md fehlen
           for _ in $(seq 100); do
             sleep 30
@@ -86,4 +86,4 @@ jobs:
             git ls-remote --exit-code --heads origin "refs/heads/$branch" > /dev/null || code=$?
             if [ "$code" = 2 ]; then echo "Fertig, $branch ist gemergt und gelöscht"; exit; fi # 2: gibt es nicht mehr
           done
-          echo "::warning::Das Release ist fertig, aber $branch ist noch nicht gemergt. Ist die App Rusty-Release-Ablauf in diesem Repo installiert (https://github.com/settings/installations)? Was sonst hakt, steht am letzten Lauf von https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml"
+          echo "::warning::Das Release ist fertig, aber $branch ist noch nicht gemergt. Nachholen: gh workflow run neuerungen.yml -R DcBexter/rust-bausteine. Hilft das nicht: Ist die App Rusty-Release-Ablauf in diesem Repo installiert (https://github.com/settings/installations)? Was sonst hakt, steht am letzten Lauf von https://github.com/DcBexter/rust-bausteine/actions/workflows/neuerungen.yml"
