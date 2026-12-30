@@ -20,7 +20,7 @@ pub use draw::bar;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use space::scan::Drive;
-use space::search::{self, Order, Query};
+use space::search::{self, By, Order, Query};
 use space::text::t;
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
@@ -55,6 +55,10 @@ pub struct View {
     show: Show,
     query: String,
     typing: bool,
+    /// What the entries of a folder are sorted by, and what the files of all folders. The session keeps that of the
+    /// duplicates.
+    folders_order: Order,
+    files_order: Order,
     rows: Vec<u32>,
     /// How many files fit the search and what they take up.
     found: (usize, u64),
@@ -105,6 +109,8 @@ impl View {
             show: Show::default(),
             query: String::new(),
             typing: false,
+            folders_order: Order::default(),
+            files_order: Order::default(),
             rows: Vec::new(),
             found: (0, 0),
             at: 0,
@@ -218,9 +224,15 @@ impl View {
             self.dir = tree.node(self.dir).parent;
         }
         match self.show {
-            Show::Folders => self.rows = tree.kids(self.dir).to_vec(),
+            Show::Folders => {
+                self.rows = tree.kids(self.dir).to_vec();
+                // they come sorted by what they take up
+                if self.folders_order != Order::default() {
+                    self.folders_order.sort(&tree, &mut self.rows);
+                }
+            }
             Show::Files => {
-                let hits = search::files(&tree, &Query::new(&self.query), None, Order::default(), MOST_ROWS);
+                let hits = search::files(&tree, &Query::new(&self.query), None, self.files_order, MOST_ROWS);
                 (self.rows, self.found) = (hits.ids, (hits.found, hits.alloc));
             }
             Show::Dups => {
@@ -230,6 +242,36 @@ impl View {
             }
         }
         self.at = self.at.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// What the list that is shown is sorted by.
+    fn order(&self) -> Order {
+        match self.show {
+            Show::Folders => self.folders_order,
+            Show::Files => self.files_order,
+            Show::Dups => self.session.dup_order(),
+        }
+    }
+
+    /// Sorts by the next column, names from A and everything else from the largest, or the other way round. The same entry
+    /// stays chosen.
+    fn sort(&mut self, turn: bool) {
+        let Order { by, up } = self.order();
+        let next = match by {
+            By::Alloc => By::Name,
+            By::Name => By::Time,
+            By::Time if self.show == Show::Folders => By::Files,
+            _ => By::Alloc,
+        };
+        let order = if turn { Order { by, up: !up } } else { Order { by: next, up: next == By::Name } };
+        let chosen = self.rows.get(self.at).copied();
+        match self.show {
+            Show::Folders => self.folders_order = order,
+            Show::Files => self.files_order = order,
+            Show::Dups => self.session.sort_dups(order),
+        }
+        self.changed();
+        self.at = self.rows.iter().position(|&id| Some(id) == chosen).unwrap_or(0);
     }
 
     /// Shows a folder with one of its entries chosen.
@@ -376,6 +418,8 @@ impl View {
                 let mark = self.rows.get(self.at).and_then(|&id| self.session.mark(id));
                 self.actions.extend(mark.map(|m| Action::Mark(m.id)));
             }
+            KeyCode::Char('t') if tree => self.sort(false),
+            KeyCode::Char('T') if tree => self.sort(true),
             KeyCode::Char('r') | KeyCode::F(5) => self.read_again(),
             KeyCode::Char('?') if !self.own_help => {
                 let lines = keys().into_iter().map(|(key, what)| (Kind::Plain, format!("{key:<11}{what}")));
@@ -504,8 +548,8 @@ pub fn keys() -> [(&'static str, &'static str); 15] {
         ("a", t("alle bis auf die neueste markieren", "mark all but the newest")),
         (t("Entf, d", "Del, d"), t("in den Papierkorb", "to the recycle bin")),
         (t("⇧Entf, D", "⇧Del, D"), t("endgültig löschen", "delete for good")),
-        ("o", t("öffnen", "open")),
-        ("e", t("im Ordner zeigen", "show in its folder")),
+        ("t, T", t("nach der nächsten Spalte sortieren, umkehren", "sort by the next column, turn round")),
+        ("o, e", t("öffnen, im Ordner zeigen", "open, show in its folder")),
         ("c", t("Pfad kopieren", "copy the path")),
         ("m", t("zum Fund des Programms", "to what the program found")),
         ("r, F5", t("neu einlesen", "read again")),

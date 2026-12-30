@@ -434,6 +434,84 @@ fn hints_are_whole_in_a_narrow_window() {
     assert!(picture_of(&mut v, 24, 10).contains("Größte Dateien   1 Datei"));
 }
 
+/// Every column but the bar and the share, which go with what an entry takes up.
+#[test]
+fn a_key_sorts_by_the_next_column() {
+    // Beta 25 (one file, new), alpha 30 (two files, old), c 5
+    let mut b = Builder::new("X:");
+    let beta = b.add(0, "Beta", Kind::Folder, 0);
+    let alpha = b.add(0, "alpha", Kind::Folder, 0);
+    for (dir, name, size, time) in [
+        (beta, "c.txt", 25, 900_000_000),
+        (alpha, "b.txt", 20, 1),
+        (alpha, "a.bin", 10, 5),
+        (0, "d.log", 5, 500_000_000),
+    ] {
+        b.add(dir, name, Kind::File(size), time);
+    }
+    let mut v = view();
+    v.session.invent(Vec::new(), b.build(), Duration::ZERO);
+    v.session.read("X:".as_ref());
+    v.collect();
+    let names = |v: &View| {
+        let tree = v.session.tree().unwrap();
+        v.rows.iter().map(|&i| tree.name(i).into_owned()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(names(&v), "alpha Beta d.log");
+    assert!(picture(&mut v).contains("Belegt ▼"));
+    press(&mut v, &[KeyCode::Down]);
+    let beta = v.rows[v.at];
+    let (next, turn) = (KeyCode::Char('t'), KeyCode::Char('T'));
+    for (key, head, wanted) in [
+        (next, "Name ▲", "alpha Beta d.log"),
+        (turn, "Name ▼", "d.log Beta alpha"),
+        (next, "Geändert ▼", "Beta d.log alpha"),
+        (next, "Dateien ▼", "alpha Beta d.log"),
+        (turn, "Dateien ▲", "d.log Beta alpha"),
+        (next, "Belegt ▼", "alpha Beta d.log"),
+        (turn, "Belegt ▲", "d.log Beta alpha"),
+    ] {
+        press(&mut v, &[key]);
+        assert_eq!(names(&v), wanted, "{head}");
+        assert_eq!(v.rows[v.at], beta, "the same stays chosen");
+        // in the narrowest window as well one sees by what
+        for width in [40, 80, 110] {
+            let p = picture_of(&mut v, width, 10);
+            assert!(p.contains(head) && p.matches(['▲', '▼']).count() == 1 && p.contains("Beta"), "{width}: {p}");
+        }
+    }
+    // each list has its own
+    press(&mut v, &[KeyCode::Char('f')]);
+    assert_eq!(names(&v), "c.txt b.txt a.bin d.log");
+    press(&mut v, &[next]);
+    assert_eq!(names(&v), "a.bin b.txt c.txt d.log");
+    let p = picture(&mut v);
+    assert!(p.contains("Alle Dateien") && !p.contains("Größte"), "{p}");
+    press(&mut v, &[next, next]);
+    assert!(picture(&mut v).contains("Größte Dateien") && names(&v) == "c.txt b.txt a.bin d.log");
+    let id = |v: &View, name: &str| v.rows[names(v).split(' ').position(|n| n == name).unwrap()];
+    let pairs = [["b.txt", "a.bin"], ["d.log", "c.txt"]].map(|pair| pair.map(|n| id(&v, n)).to_vec());
+    v.session.invent_dups(pairs.map(|ids| space::dups::Group { size: 5, ids }).into());
+    v.show(Show::Dups);
+    press(&mut v, &[next]);
+    assert_eq!(names(&v), "a.bin b.txt c.txt d.log");
+    press(&mut v, &[turn]);
+    assert_eq!(names(&v), "d.log c.txt b.txt a.bin");
+    press(&mut v, &[next]);
+    assert!(names(&v).starts_with("c.txt d.log"));
+    for (width, head) in [(40, "Geändert ▼"), (110, "Geändert ▼")] {
+        let p = picture_of(&mut v, width, 10);
+        assert!(p.contains(head) && p.contains("2 ×"), "{p}");
+    }
+    // where hardly anything fits, the entries matter more than the heads
+    assert!(!picture_of(&mut v, 40, 7).contains('▼'));
+    // at the drives there is nothing to sort, and in the search it is a letter
+    press(&mut v, &[KeyCode::Char('/'), next]);
+    assert_eq!(v.query, "t");
+    press(&mut v, &[KeyCode::Esc, KeyCode::Esc]);
+    assert!(v.session.tree().is_none() && !v.key(next.into()));
+}
+
 /// `cargo test -p space-terminal pictures -- --ignored --nocapture` shows how it looks.
 #[test]
 #[ignore = "to look at"]

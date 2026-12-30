@@ -7,6 +7,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Cell, Clear, Padding, Paragraph, Row, Table};
 use space::scan::Drive;
+use space::search::{By, Order};
 use space::text::{bytes, count, date, decimal, files, harmless, percent, t};
 use space::tree::{CLOUD, DENIED, NONE, Tree};
 use space::{Question, Way};
@@ -129,7 +130,8 @@ impl View {
     pub(crate) fn paint(&mut self, f: &mut Frame, area: Rect) {
         let rows = [Constraint::Length(1), Constraint::Length(2), Constraint::Min(0), Constraint::Length(1)];
         let [head, info, body, foot] = Layout::vertical(rows).areas(area);
-        self.high = body.height as usize;
+        let titled = self.session.tree().is_some() && body.height > 3;
+        self.high = body.height as usize - usize::from(titled);
         // what stands on the right gives way when both do not fit
         let beside = |f: &mut Frame, area: Rect, left: Line<'static>, right: String| {
             let right = Line::from(right).dim().right_aligned();
@@ -150,8 +152,8 @@ impl View {
         self.top = self.top.min(self.at).max((self.at + 1).saturating_sub(self.high.max(1)));
         let shown = self.top..(self.top + self.high).min(self.len());
         match self.session.tree().cloned() {
-            Some(tree) if self.show == Show::Dups => self.dup_rows(f, body, &tree, shown),
-            Some(tree) => self.entries(f, body, &tree, shown),
+            Some(tree) if self.show == Show::Dups => self.dup_rows(f, body, &tree, shown, titled),
+            Some(tree) => self.entries(f, body, &tree, shown, titled),
             None => self.drive_rows(f, body, shown),
         }
         if let (Some(tree), Some(q)) = (self.session.tree(), self.session.question()) {
@@ -212,6 +214,7 @@ impl View {
                 ("u", list(Show::Dups, t("Duplikate", "duplicates")), 1),
                 (t("Entf", "Del"), t("Papierkorb", "recycle bin"), 0),
                 (t("⇧Entf", "⇧Del"), t("löschen", "delete"), 3),
+                ("t", t("sortieren", "sort"), 5),
                 ("r", t("neu", "again"), 6),
                 ("o", t("öffnen", "open"), 7),
                 ("e", t("zeigen", "show"), 7),
@@ -315,7 +318,11 @@ impl View {
 
     fn info_files(&self, width: usize) -> Line<'static> {
         let what = if self.query.is_empty() && !self.typing {
-            t("Größte Dateien", "Largest files").bold()
+            if self.files_order == Order::default() {
+                t("Größte Dateien", "Largest files").bold()
+            } else {
+                t("Alle Dateien", "All files").bold()
+            }
         } else {
             format!("/{}", self.query).bold()
         };
@@ -404,17 +411,31 @@ impl View {
         line
     }
 
-    fn entries(&self, f: &mut Frame, area: Rect, tree: &Tree, shown: Range<usize>) {
+    /// The heads of the columns, with an arrow at the one that is sorted by.
+    fn heads<const N: usize>(&self, cols: [(&'static str, Option<By>); N], name: usize) -> Row<'static> {
+        let Order { by, up } = self.order();
+        Row::new(cols.into_iter().enumerate().map(move |(i, (title, of))| {
+            let sorted = of == Some(by);
+            let text = if sorted { format!("{title} {}", if up { "▲" } else { "▼" }) } else { title.into() };
+            let line = Line::from(if sorted { text.bold() } else { text.dim() });
+            Cell::from(if i == name { line } else { line.right_aligned() })
+        }))
+    }
+
+    fn entries(&self, f: &mut Frame, area: Rect, tree: &Tree, shown: Range<usize>, titled: bool) {
         let by_file = self.show == Show::Files;
         if self.rows.is_empty() {
             let text = if by_file { t("Nichts gefunden", "Nothing found") } else { t("Leer", "Empty") };
             return f.render_widget(text.dim(), area);
         }
         let whole = tree.node(if by_file { tree.root } else { self.dir }).alloc;
-        // the names need the room most: first the date and the number of files give way, then the bar
-        let wide = area.width >= 100;
+        // the names need the room most: first the date and the number of files give way, then the bar; but what the list is
+        // sorted by is there
+        let (wide, by) = (area.width >= 100, self.order().by);
+        let (counts, dates) = (if by_file { false } else { wide || by == By::Files }, wide || by == By::Time);
         let bar_width = [(120, 20), (60, 10)].iter().find(|w| area.width >= w.0).map_or(0, |w| w.1);
-        let widths = [1, if wide && !by_file { 18 } else { 0 }, if wide { 10 } else { 0 }, 9, bar_width, 7];
+        let share_width = if area.width < 60 && (counts || dates) { 0 } else { 7 };
+        let widths = [1, if counts { 9 } else { 0 }, if dates { 10 } else { 0 }, 9, bar_width, share_width];
         // one cell between two columns
         let name = (area.width as usize).saturating_sub(widths.iter().sum::<usize>() + widths.len());
         let rows = shown.map(|i| {
@@ -424,7 +445,7 @@ impl View {
             Row::new([
                 pointer(i == self.at),
                 Cell::from(self.entry_line(tree, id, name)),
-                right(if n.is_dir() { files(n.files as u64) } else { String::new() }).dim(),
+                right(if n.is_dir() { count(n.files as u64) } else { String::new() }).dim(),
                 right(date(n.mtime)).dim(),
                 right(bytes(n.alloc)),
                 Line::from(bar_spans(share, bar_width, Color::Cyan)).into(),
@@ -432,17 +453,31 @@ impl View {
             ])
             .style(chosen(i == self.at))
         });
-        f.render_widget(Table::new(rows, columns(&widths, 1, name)), area);
+        let mut table = Table::new(rows, columns(&widths, 1, name));
+        if titled {
+            let cols = [
+                ("", None),
+                ("Name", Some(By::Name)),
+                (t("Dateien", "Files"), Some(By::Files)),
+                (t("Geändert", "Changed"), Some(By::Time)),
+                (t("Belegt", "On disk"), Some(By::Alloc)),
+                ("", None),
+                (t("Anteil", "Share"), None),
+            ];
+            table = table.header(self.heads(cols, 1));
+        }
+        f.render_widget(table, area);
     }
 
     /// Files that are the same stand together, held by a bracket.
-    fn dup_rows(&self, f: &mut Frame, area: Rect, tree: &Tree, shown: Range<usize>) {
+    fn dup_rows(&self, f: &mut Frame, area: Rect, tree: &Tree, shown: Range<usize>, titled: bool) {
         if self.rows.is_empty() {
             let none = t("Keine Duplikate gefunden", "No duplicates found");
             return f.render_widget(if self.session.comparing().is_some() { "…" } else { none }.dim(), area);
         }
         let group = |i: usize| self.group_of.get(i);
-        let widths = [1, 1, 3, 5, 9, if area.width >= 100 { 10 } else { 0 }];
+        let dates = area.width >= 100 || self.order().by == By::Time;
+        let widths = [1, 1, 3, 5, 9, if dates { 10 } else { 0 }];
         let name = (area.width as usize).saturating_sub(widths.iter().sum::<usize>() + widths.len());
         let rows = shown.map(|i| {
             let id = self.rows[i];
@@ -464,12 +499,25 @@ impl View {
                 Cell::from(if marked { "[x]".yellow() } else { "[ ]".dim() }),
                 if marked { line.yellow() } else { line }.into(),
                 right(same.map_or(String::new(), |g| format!("{} ×", g.ids.len()))),
-                right(bytes(n.size)),
+                right(bytes(n.alloc)),
                 right(date(n.mtime)).dim(),
             ])
             .style(chosen(i == self.at))
         });
-        f.render_widget(Table::new(rows, columns(&widths, 3, name)), area);
+        let mut table = Table::new(rows, columns(&widths, 3, name));
+        if titled {
+            let cols = [
+                ("", None),
+                ("", None),
+                ("", None),
+                ("Name", Some(By::Name)),
+                ("", None),
+                (t("Belegt", "On disk"), Some(By::Alloc)),
+                (t("Geändert", "Changed"), Some(By::Time)),
+            ];
+            table = table.header(self.heads(cols, 3));
+        }
+        f.render_widget(table, area);
     }
 
     fn drive_rows(&self, f: &mut Frame, area: Rect, shown: Range<usize>) {

@@ -31,6 +31,7 @@ for action in view.actions() {
 | `f`, `u` | größte Dateien, Duplikate |
 | Leertaste, `a` | Duplikate markieren, alle bis auf die neueste |
 | Entf oder `d`, Umschalt+Entf oder `D` | in den Papierkorb, endgültig löschen |
+| `t`, `T` | nach der nächsten Spalte sortieren, Richtung umkehren |
 | `o`, `e`, `c` | öffnen, im Ordner zeigen, Pfad kopieren |
 | `m` | zum Zeichen des Programms |
 | `r`, `g` | neu einlesen, Ordner angeben |
