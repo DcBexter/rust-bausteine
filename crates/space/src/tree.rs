@@ -24,7 +24,7 @@ pub const DENIED: u8 = 32;
 /// A cloud keeps it (OneDrive and the like): deleting it here deletes it everywhere.
 pub const CLOUD: u8 = 64;
 /// The file has several names. They form a ring by way of `Node::kids`.
-const SHARED: u8 = 128;
+pub(crate) const SHARED: u8 = 128;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Node {
@@ -790,6 +790,13 @@ impl Builder {
 
     pub fn build(self) -> Tree {
         Tree::build(self.part, 0, self.path)
+    }
+}
+
+#[cfg(test)]
+impl Builder {
+    pub(crate) fn into_part(self) -> Part {
+        self.part
     }
 }
 

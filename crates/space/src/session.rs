@@ -33,7 +33,8 @@ pub enum Action {
     Mark(u64),
     /// Let the person choose a folder, then [`Session::read`].
     PickFolder,
-    /// Start again with administrator rights and read this. Only when [`Offers`] says so.
+    /// Read this with administrator rights: with [`Session::read_elevated`], or by starting again with them. Only when
+    /// [`Offers`] says so.
     Elevate(PathBuf),
     /// The settings of the view were changed: keep them.
     Save,
@@ -87,6 +88,11 @@ pub type Stays = Arc<dyn Fn(&Tree, &[u32]) -> Vec<Option<String>> + Send + Sync>
 /// Brings back what went to the recycle bin from these places, and says for each why that did not work, if so. Called on a
 /// thread of its own.
 pub type Restore = Arc<dyn Fn(&[PathBuf]) -> Vec<Result<(), String>> + Send + Sync>;
+
+/// Reads this with administrator rights the session does not have, such as by a helper that sends what it found (see
+/// [`Found::send`]). Whether the system may ask the person for them is said as well; `None` when there are none, because of
+/// a no or because nobody was to be asked. Called on a thread of its own. It should end soon after `Progress::stop` is set.
+pub type Elevated = Arc<dyn Fn(&Path, &scan::Progress, bool) -> Option<Result<Found, String>> + Send + Sync>;
 
 /// What is to be deleted once the person says yes.
 #[derive(Clone, Debug)]
@@ -232,7 +238,7 @@ type Restored = Vec<Result<(), String>>;
 enum Change {
     Deleted(Vec<Outcome>),
     Restored(Binned, Restored),
-    Replace(u32, Tree),
+    Replace(u32, Found),
     Remove(u32),
 }
 
@@ -241,12 +247,17 @@ pub struct Session {
     pub offers: Offers,
     /// How the program brings back what it moved to the recycle bin. Without this the views offer no undoing.
     pub restore: Option<Restore>,
+    /// How the program reads with administrator rights, for [`Session::read_elevated`].
+    pub elevated: Option<Elevated>,
     drives_rx: Option<mpsc::Receiver<Vec<Drive>>>,
     tree: Option<Arc<Tree>>,
     by_table: bool,
     note: Option<String>,
     took: Duration,
+    /// This program has administrator rights.
     admin: bool,
+    /// The whole tree was read with them, here or by somebody else. What is missing now, they do not help with.
+    full: bool,
     job: Option<(scan::Job, Option<u32>)>,
     /// Folders of the tree that are read again after this one.
     again: Vec<u32>,
@@ -300,12 +311,14 @@ impl Session {
             drives: Vec::new(),
             offers: Offers::default(),
             restore: None,
+            elevated: None,
             drives_rx: None,
             tree: None,
             by_table: false,
             note: None,
             took: Duration::ZERO,
             admin: sys::is_admin(),
+            full: false,
             job: None,
             again: Vec::new(),
             quiet: false,
@@ -334,7 +347,7 @@ impl Session {
     /// From now on it only shows this and never looks at the computer: for pictures and for trying out.
     pub fn invent(&mut self, drives: Vec<Drive>, tree: Tree, took: Duration) {
         (self.drives, self.took, self.drives_rx) = (drives, took, None);
-        self.invented = Some(Found { tree, by_table: false, note: None });
+        self.invented = Some(Found { tree, by_table: false, admin: false, note: None });
     }
 
     fn waker(&self) -> impl Fn() + Send + 'static {
@@ -363,7 +376,7 @@ impl Session {
     pub fn hidden(&self) -> u64 {
         let (Some(tree), Some(drive)) = (&self.tree, self.drive()) else { return 0 };
         let lost = drive.used().saturating_sub(tree.node(tree.root).alloc);
-        if self.by_table || self.admin || self.invented.is_some() || lost < drive.total / 100 { 0 } else { lost }
+        if self.full || self.invented.is_some() || lost < drive.total / 100 { 0 } else { lost }
     }
 
     /// How many folders the system did not let us look into. What is in them is missing from every sum.
@@ -371,9 +384,17 @@ impl Session {
         self.denied
     }
 
-    /// Whether administrator rights could show more or allow more: the program can ask for them and has none.
+    /// Whether administrator rights could show more: the program can ask for them, and what is shown was read without.
     pub fn could_elevate(&self) -> bool {
-        self.offers.elevate && !self.admin
+        self.offers.elevate && !self.admin && !self.full && !self.is_far()
+    }
+
+    /// The tree is from another computer, where the rights of this one mean nothing.
+    fn is_far(&self) -> bool {
+        let Some(tree) = &self.tree else { return false };
+        let around = self.drives.iter().filter(|d| tree.path.starts_with(&d.path));
+        around.max_by_key(|d| d.path.as_os_str().len()).is_some_and(|d| !d.local)
+            || (cfg!(windows) && tree.path.as_os_str().as_encoded_bytes().starts_with(br"\\"))
     }
 
     /// The reading that is going on, and whether all is read or only a part of the tree again.
@@ -461,10 +482,21 @@ impl Session {
     /// Reads a drive or folder. What was there before stays until this is done, only a question that is open is gone. Not
     /// while something is being deleted.
     pub fn read(&mut self, path: &Path) {
-        self.begin(path, What::Whole);
+        self.begin(path, What::Whole, None);
     }
 
-    fn begin(&mut self, path: &Path, what: What) {
+    /// The same with administrator rights, by way of `elevated`: the person has asked for it, so the system may ask back.
+    /// After a no everything is as before, without any news.
+    pub fn read_elevated(&mut self, path: &Path) {
+        self.begin(path, What::Whole, self.elevated.clone().map(|read| (read, true)));
+    }
+
+    /// What was read with administrator rights is read again with them, as long as that takes no question.
+    fn as_before(&self) -> Option<(Elevated, bool)> {
+        self.elevated.clone().filter(|_| self.full && !self.admin).map(|read| (read, false))
+    }
+
+    fn begin(&mut self, path: &Path, what: What, elevated: Option<(Elevated, bool)>) {
         if self.changes_files() {
             return;
         }
@@ -476,7 +508,7 @@ impl Session {
         }
         // what was read first may be a link by now, and what must stay is only recognized without links
         let path = path.to_str().map_or_else(|| path.into(), scan::plain);
-        self.job = Some((scan::begin(path, what, self.waker()), None));
+        self.job = Some((scan::begin(path, what, elevated, self.waker()), None));
     }
 
     /// A question about entries of the tree means nothing once these are read again or brought back, and are others, or
@@ -492,7 +524,7 @@ impl Session {
         let all = matches!(self.job, Some((_, None)));
         let Some(tree) = self.tree.clone().filter(|_| !all && !self.changes_files()) else { return };
         if id == tree.root {
-            self.read(&tree.path);
+            self.begin(&tree.path, What::Whole, self.as_before());
         } else if self.invented.is_none() && !tree.node(id).is(JUNCTION) {
             self.withdraw();
             self.again.push(id);
@@ -519,7 +551,7 @@ impl Session {
         });
         match nearest {
             Some(id) => self.read_again(id),
-            None => self.begin(path, What::Around),
+            None => self.begin(path, What::Around, None),
         }
         // reading forgets what was wanted before
         self.wanted = Some(path.into());
@@ -552,7 +584,8 @@ impl Session {
         let Some(tree) = self.tree.as_ref().filter(|_| self.job.is_none()) else { return };
         while let Some(id) = self.again.pop() {
             if !tree.node(id).is(GONE) {
-                self.job = Some((scan::begin(tree.path_of(id), What::Again, self.waker()), Some(id)));
+                let job = scan::begin(tree.path_of(id), What::Again, self.as_before(), self.waker());
+                self.job = Some((job, Some(id)));
                 return;
             }
         }
@@ -580,6 +613,7 @@ impl Session {
     fn forget(&mut self) {
         self.stop_dups();
         (self.tree, self.question, self.asking) = (None, None, None);
+        self.full = false;
         self.known = dups::Known { order: self.known.order, ..Default::default() };
         self.binned.iter_mut().for_each(|b| b.taken = None);
         self.changes.clear();
@@ -589,7 +623,7 @@ impl Session {
 
     fn found(&mut self, found: Found, took: Duration) {
         self.forget();
-        (self.took, self.by_table, self.note) = (took, found.by_table, found.note);
+        (self.took, self.by_table, self.full, self.note) = (took, found.by_table, found.admin, found.note);
         (self.searched, self.denied) = (found.tree.root, found.tree.denied());
         self.tree = Some(Arc::new(found.tree));
         self.find_marks();
@@ -1010,8 +1044,10 @@ impl Session {
 
     fn has_read(&mut self, job: scan::Job, into: Option<u32>, (read, took): scan::Read) {
         match (read, into) {
+            // the person said no to the system, and knows that
+            (Err(_), _) if job.refused.load(Relaxed) => self.wanted = None,
             (Ok(found), None) => return self.found(found, took),
-            (Ok(found), Some(id)) => self.changes.push(Change::Replace(id, found.tree)),
+            (Ok(found), Some(id)) => self.changes.push(Change::Replace(id, found)),
             (Err(_), Some(id)) if job.missing.load(Relaxed) => {
                 self.changes.push(Change::Remove(id));
             }
@@ -1045,7 +1081,10 @@ impl Session {
                 Change::Replace(id, new) => {
                     let Some(tree) = self.tree.as_mut().filter(|t| !t.node(id).is(GONE)) else { continue };
                     let tree = Arc::make_mut(tree);
-                    if tree.replace(id, new) {
+                    let less = !new.admin && new.tree.denied() > 0;
+                    if tree.replace(id, new.tree) {
+                        // what was known of it before is missing now
+                        self.full &= !less;
                         self.known.read_again(tree);
                         self.changed();
                     } else {
@@ -1382,6 +1421,89 @@ mod tests {
         assert!(news.iter().any(|n| matches!(n, News::Deleted(r) if r.done.contains("Papierkorb"))));
         s.read(&dir.join("fehlt"));
         assert!(matches!(&settle(&mut s)[..], [News::Failed(_, why), ..] if why == "Das gibt es nicht (mehr)."));
+    }
+
+    /// Reads as somebody with administrator rights who finds one file more, says no to `no`, and notes what was asked.
+    fn helper(no: &Arc<AtomicBool>) -> (Elevated, mpsc::Receiver<(PathBuf, bool)>) {
+        let (tx, asked) = mpsc::channel();
+        let (tx, no) = (std::sync::Mutex::new(tx), no.clone());
+        let read = move |path: &Path, _: &scan::Progress, ask: bool| {
+            tx.lock().unwrap().send((path.to_path_buf(), ask)).unwrap();
+            if no.load(Relaxed) {
+                return None;
+            }
+            let mut b = tree::Builder::new(path);
+            b.add(0, "geheim", tree::Kind::File(500), 0);
+            let locked = b.add(0, "zu", tree::Kind::Folder, 0);
+            b.flag(locked, tree::DENIED);
+            Some(Ok(Found { tree: b.build(), by_table: false, admin: true, note: None }))
+        };
+        (Arc::new(read), asked)
+    }
+
+    #[test]
+    fn administrator_rights_only_after_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        write(dir.join("eins/x"), 10);
+        let no = Arc::new(AtomicBool::new(true));
+        let mut s = session("");
+        // the runners of GitHub have them
+        s.admin = false;
+        s.offers.elevate = true;
+        let (read, asked) = helper(&no);
+        s.elevated = Some(read);
+        let files = |s: &Session| s.tree().map(|t| t.node(t.root).files);
+        s.read(&dir);
+        settle(&mut s);
+        assert!(asked.try_recv().is_err() && s.could_elevate() != sys::is_admin(), "nobody is asked without a click");
+
+        // a no changes nothing and says nothing
+        let before = s.tree().unwrap().clone();
+        s.read_elevated(&dir);
+        assert!(s.reading().unwrap().0.asks);
+        assert!(settle(&mut s).is_empty() && Arc::ptr_eq(&before, s.tree().unwrap()));
+        assert_eq!(asked.try_recv().unwrap(), (dir.clone(), true));
+        drop(before);
+
+        no.store(false, Relaxed);
+        s.read_elevated(&dir);
+        assert!(settle(&mut s).iter().any(|n| matches!(n, News::Read)));
+        assert_eq!((files(&s), s.denied(), s.hidden(), s.could_elevate()), (Some(1), 1, 0, false));
+        assert_eq!(asked.try_recv().unwrap(), (dir.clone(), true));
+
+        // from now on it is read again like that, but without a question
+        s.read_again(0);
+        settle(&mut s);
+        assert_eq!((asked.try_recv().unwrap(), files(&s)), ((dir.clone(), false), Some(1)));
+        let locked = id(&s, &dir, "zu");
+        std::fs::create_dir(dir.join("zu")).unwrap();
+        s.read_again(locked);
+        settle(&mut s);
+        assert_eq!((asked.try_recv().unwrap(), files(&s)), ((dir.join("zu"), false), Some(2)));
+        assert!(s.full);
+
+        // the helper is gone: as always, and then the rights can be asked for again
+        no.store(true, Relaxed);
+        s.read_again(0);
+        settle(&mut s);
+        assert_eq!((asked.try_recv().unwrap(), files(&s)), ((dir.clone(), false), Some(1)));
+        assert_eq!((s.full, s.could_elevate()), (sys::is_admin(), !sys::is_admin()));
+        assert!(s.tree().unwrap().find(&[dir.join("eins/x")])[0].is_some());
+    }
+
+    #[test]
+    fn rights_of_this_computer_mean_nothing_on_another_one() {
+        let mut s = session("");
+        s.admin = false;
+        s.offers.elevate = true;
+        let drive = |path: &str, local| Drive { path: path.into(), local, ..Default::default() };
+        let (near, far) = if cfg!(windows) { ("C:\\", "Z:\\") } else { ("/", "/mnt/server") };
+        for (path, may) in [(near, true), (far, false)] {
+            s.invent(vec![drive(near, true), drive(far, false)], tree::Builder::new(path).build(), Duration::ZERO);
+            s.read(path.as_ref());
+            assert_eq!(s.could_elevate(), may, "{path}");
+        }
     }
 
     #[test]

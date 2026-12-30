@@ -1,6 +1,7 @@
 //! Reads a drive or folder. Folder by folder (`walk`), only whole NTFS drives with NVMe or a moving head come from their
 //! file table (`mft`), and that only when the program has administrator rights already. It never asks for them.
 
+use crate::session::Elevated;
 #[cfg(target_os = "linux")]
 pub use crate::sys::{Mount, mounts};
 pub use crate::sys::{is_admin, is_drive, long_path, plain, space, tidy};
@@ -55,12 +56,23 @@ pub struct Progress {
     pub stop: AtomicBool,
 }
 
+impl Progress {
+    fn begin_again(&self) {
+        for n in [&self.files, &self.dirs, &self.done] {
+            n.store(0, Relaxed);
+        }
+        self.bytes.store(0, Relaxed);
+    }
+}
+
 /// What was read, and how.
 #[derive(Clone, Debug)]
 pub struct Found {
     pub tree: Tree,
     /// Straight from the file table of the drive instead of folder by folder.
     pub by_table: bool,
+    /// By somebody with administrator rights, here or in a helper: whatever is missing nobody may read.
+    pub admin: bool,
     /// Why the file table was tried and did not do, for whoever looks for a fault.
     pub note: Option<String>,
 }
@@ -77,6 +89,10 @@ pub struct Job {
     pub rx: mpsc::Receiver<Read>,
     /// It failed because there is nothing at `path` any more.
     pub(crate) missing: Arc<AtomicBool>,
+    /// The system asks the person for administrator rights first. Until it has an answer nothing is found.
+    pub asks: bool,
+    /// The answer was no.
+    pub(crate) refused: Arc<AtomicBool>,
 }
 
 /// What `begin` reads.
@@ -94,25 +110,45 @@ pub(crate) enum What {
 /// again the folders are always enough, and it keeps its path.
 /// `wake` is called when it is over.
 pub fn start(path: PathBuf, whole: bool, wake: impl Fn() + Send + 'static) -> Job {
-    begin(path, if whole { What::Whole } else { What::Again }, wake)
+    begin(path, if whole { What::Whole } else { What::Again }, None, wake)
 }
 
-pub(crate) fn begin(path: PathBuf, what: What, wake: impl Fn() + Send + 'static) -> Job {
-    let (p, since, missing) = (Arc::new(Progress::default()), Instant::now(), Arc::new(AtomicBool::new(false)));
-    let (at, progress, is_missing) = (path.clone(), p.clone(), missing.clone());
+/// `elevated`: who reads with administrator rights, and whether the person may be asked for them. When not, and there are
+/// none, or reading that way fails, it is read as always.
+pub(crate) fn begin(
+    path: PathBuf,
+    what: What,
+    elevated: Option<(Elevated, bool)>,
+    wake: impl Fn() + Send + 'static,
+) -> Job {
+    let (p, since) = (Arc::new(Progress::default()), Instant::now());
+    let [missing, refused] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let (at, progress, is_missing, is_refused) = (path.clone(), p.clone(), missing.clone(), refused.clone());
+    let asks = elevated.as_ref().is_some_and(|(_, ask)| *ask);
     let work = move || {
         // here and not before: a network drive that is gone answers only after a long time
         let whole = what != What::Again;
         let around = at.parent().filter(|_| what == What::Around && at.is_file());
         let at = around.unwrap_or(&at);
         let at = if whole { sys::tidy_path(at) } else { at.into() };
-        let read = scan(&at, whole && is_admin(), &progress);
+        let by_other = elevated.and_then(|(read, _)| read(&at, &progress, asks));
+        let read = match by_other {
+            None if asks => {
+                is_refused.store(true, Relaxed);
+                Err(String::new())
+            }
+            Some(read) if asks || read.is_ok() => read,
+            _ => {
+                progress.begin_again();
+                scan(&at, whole && is_admin(), &progress)
+            }
+        };
         if read.is_err() && at.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
             is_missing.store(true, Relaxed);
         }
         (read, since.elapsed())
     };
-    Job { path, p, since, rx: background::run(work, wake), missing }
+    Job { path, p, since, rx: background::run(work, wake), missing, asks, refused }
 }
 
 /// Lists the drives in a thread of its own: at once those at this computer, then again with each on the network that
@@ -197,6 +233,7 @@ pub fn scan(path: &Path, admin: bool, p: &Progress) -> Result<Found, String> {
     let real = std::fs::canonicalize(path).ok();
     let mut found = read(path, admin, p)?;
     found.tree.real = real;
+    found.admin = is_admin();
     Ok(found)
 }
 
@@ -208,7 +245,7 @@ fn read(path: &Path, admin: bool, p: &Progress) -> Result<Found, String> {
     {
         match crate::mft::scan(letter, p) {
             Ok(tree) if believable(tree.node(tree.root).alloc, space(path)) => {
-                return Ok(Found { tree, by_table: true, note: None });
+                return Ok(Found { tree, by_table: true, admin: true, note: None });
             }
             Err(e) if p.stop.load(Relaxed) => return Err(e),
             // found too much or too little: then something was read wrongly
@@ -217,17 +254,14 @@ fn read(path: &Path, admin: bool, p: &Progress) -> Result<Found, String> {
             Err(e) => note = Some(e),
         }
         // the folders are counted from the beginning
-        for n in [&p.files, &p.dirs, &p.done] {
-            n.store(0, Relaxed);
-        }
-        p.bytes.store(0, Relaxed);
+        p.begin_again();
     }
-    crate::walk::folders(path, p).map(|tree| Found { tree, by_table: false, note })
+    crate::walk::folders(path, p).map(|tree| Found { tree, by_table: false, admin: false, note })
 }
 
 #[cfg(target_os = "linux")]
 fn read(path: &Path, _: bool, p: &Progress) -> Result<Found, String> {
-    crate::walk::folders(path, p).map(|tree| Found { tree, by_table: false, note: None })
+    crate::walk::folders(path, p).map(|tree| Found { tree, by_table: false, admin: false, note: None })
 }
 
 /// Whether what was found fits what Windows says is used. A tenth and 2 GB are left for what no file names.
