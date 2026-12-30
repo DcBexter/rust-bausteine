@@ -119,6 +119,8 @@ struct Files {
     hits: Hits,
     sorted: Sorted,
     focus: bool,
+    /// The keys were for the search in the last picture.
+    typing: bool,
     rx: Option<mpsc::Receiver<Hits>>,
     stale: bool,
 }
@@ -755,10 +757,21 @@ impl View {
 
     fn keys(&mut self, ctx: &Context) {
         let dialog = ctx.memory(|m| m.top_modal_layer().is_some());
-        if dialog || self.message.is_some() || self.session.question().is_some() || self.session.tree().is_none() {
+        if dialog || self.message.is_some() || self.session.question().is_some() {
             return;
         }
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        // in a menu or in the search this key is for that
+        if !egui::Popup::is_any_open(ctx)
+            && !self.files.typing
+            && let Some(stop) = self.what_to_stop()
+            && hit(Modifiers::NONE, Key::Escape)
+        {
+            self.todo.push(stop);
+        }
+        if self.session.tree().is_none() {
+            return;
+        }
         if hit(Modifiers::COMMAND, Key::F) {
             self.files.focus = true;
         }
@@ -802,6 +815,17 @@ impl View {
             self.menu = true;
         }
         self.move_by_keys(ctx);
+    }
+
+    /// What the button "Cancel" in sight would end.
+    fn what_to_stop(&self) -> Option<Do> {
+        if self.session.deleting().is_some() {
+            Some(Do::Ask(Action::StopDelete))
+        } else if self.session.reading().is_some() {
+            Some(Do::Stop)
+        } else {
+            self.session.comparing().filter(|_| self.tab == Tab::Dups).map(|_| Do::StopDups)
+        }
     }
 
     /// The keys in the list of types.

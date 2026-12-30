@@ -1,7 +1,7 @@
 //! How the page looks: the drives to choose from, the lists with the map below them, and the questions in front.
 
 use crate::parts::{
-    Col, Table, body, cut, icons, number, progress_bar, share_cell, spinner, swatch, tab_button, text, title,
+    Col, Table, announce, body, cut, icons, number, progress_bar, share_cell, spinner, swatch, tab_button, text, title,
     usage_bar, weak,
 };
 use crate::parts::{item, paint_row, say, short, width};
@@ -32,6 +32,8 @@ fn frame(ui: &Ui, x: f32, y: f32) -> Frame {
 
 impl View {
     pub(crate) fn page(&mut self, ui: &mut Ui) {
+        // `search` knows better, where it is drawn
+        self.files.typing = false;
         if self.session.reading().is_some_and(|(_, all)| all) {
             self.list = None;
             return self.progress(ui);
@@ -165,7 +167,7 @@ impl View {
                 self.todo.push(Do::Home);
             }
             if self.session.reading().is_some() {
-                if icon_button(ui, icon::X, t("Abbrechen", "Cancel")).clicked() {
+                if icon_button(ui, icon::X, t("Abbrechen (Esc)", "Cancel (Esc)")).clicked() {
                     self.todo.push(Do::Stop);
                 }
             } else {
@@ -308,7 +310,10 @@ impl View {
             }
             if self.session.is_restoring() {
                 let what = t("Wird aus dem Papierkorb zurückgeholt …", "Being brought back from the recycle bin …");
-                spinner(ui, high).labelled_by(ui.label(what).id);
+                let sign = spinner(ui, high);
+                let text = ui.label(what);
+                announce(&text, what);
+                sign.labelled_by(text.id);
                 return;
             }
             if let Some((job, _)) = self.session.reading() {
@@ -340,7 +345,10 @@ impl View {
                         );
                         weak(ui, how)
                     };
-                    ui.add(egui::Label::new(line).truncate());
+                    let shown = ui.add(egui::Label::new(line).truncate());
+                    if !self.note.is_empty() {
+                        announce(&shown, &self.note);
+                    }
                 });
             });
         });
@@ -435,6 +443,7 @@ impl View {
             format!("{}  {}", icon::MAGNIFYING_GLASS, t("Dateien suchen, auch *.mp4", "Search files, also *.mp4"));
         let edit = egui::TextEdit::singleline(&mut self.files.query).hint_text(weak(ui, hint));
         let r = ui.add(edit.desired_width(ui.available_width().min(260.0)).align(Align2::LEFT_CENTER));
+        self.files.typing = r.has_focus();
         r.ctx.accesskit_node_builder(r.id, |node| node.set_label(t("Dateien suchen", "Search files")));
         if std::mem::take(&mut self.files.focus) {
             r.request_focus();
@@ -510,7 +519,8 @@ impl View {
                 let first = t("gezeigt werden die ersten", "showing the first");
                 text += &format!(" · {first} {}", count(MOST_ROWS as u64));
             }
-            ui.add(egui::Label::new(weak(ui, text)).truncate());
+            let shown = ui.add(egui::Label::new(weak(ui, &text)).truncate());
+            announce(&shown, &text);
         });
         let hits = std::mem::take(&mut self.files.hits);
         if hits.ids.is_empty() && self.files.rx.is_none() {
@@ -578,7 +588,9 @@ impl View {
         // beside the buttons or cut, but not in a line of its own, and not when only its beginning would be left
         let room = ui.available_size_before_wrap().x;
         if room > 60.0 {
-            cut(ui, room, |ui| ui.label(weak(ui, &text))).on_hover_text(text);
+            let shown = cut(ui, room, |ui| ui.label(weak(ui, &text)));
+            announce(&shown, &text);
+            shown.on_hover_text(text);
         }
     }
 
@@ -630,7 +642,8 @@ impl View {
         };
         if groups.is_empty() {
             let none = t("keine Duplikate gefunden.", "no duplicates found.");
-            ui.label(format!("{}: {none}", place(tree, self.session.searched())));
+            let text = format!("{}: {none}", place(tree, self.session.searched()));
+            announce(&ui.label(&text), &text);
             return;
         }
         let (scroll, lines) = (std::mem::take(&mut self.scroll), &self.lines);

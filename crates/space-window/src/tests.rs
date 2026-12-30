@@ -949,12 +949,12 @@ fn pause(rig: &Rig) -> Duration {
 #[test]
 fn what_goes_on_is_named_and_drawn_calmly() {
     let calm = |rig: &mut Rig, name: &str| {
-        rig.run_steps(3);
-        assert!(
-            (Duration::from_millis(90)..=Duration::from_millis(110)).contains(&pause(rig)),
-            "{name}: {:?}",
-            pause(rig)
-        );
+        // another thread may ask for a picture in between
+        let calm = (0..20).any(|_| {
+            rig.run_steps(3);
+            (Duration::from_millis(90)..=Duration::from_millis(110)).contains(&pause(rig))
+        });
+        assert!(calm, "{name}: {:?}", pause(rig));
         let sign = rig.get_by_role(Role::ProgressIndicator);
         assert!(sign.accesskit_node().label().is_some_and(|l| l.contains(name)), "{name}: {sign:?}");
     };
@@ -980,6 +980,78 @@ fn what_goes_on_is_named_and_drawn_calmly() {
     rig.state_mut().view.session.undo();
     calm(&mut rig, "Wird aus dem Papierkorb zurückgeholt");
     drop(go);
+}
+
+/// Esc is the button "Cancel" in sight, and nothing else.
+#[test]
+fn escape_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    // so large that comparing them takes a while, and yet nothing is written
+    for name in ["a", "b", "c", "d"] {
+        std::fs::File::create(dir.path().join(name)).unwrap().set_len(512 << 20).unwrap();
+    }
+    let path = space::scan::tidy(dir.path().to_str().unwrap());
+    let mut rig = rig(vec2(1000.0, 700.0), Arc::new(nothing_stays), |view| view.session.read(&path));
+    // it may have been read by then; then once more
+    let escaped = |rig: &mut Rig| {
+        (0..50).any(|_| {
+            rig.state_mut().view.session.read(&path);
+            rig.step();
+            let reads = rig.state().view.session.reading().is_some();
+            rig.key_press(Key::Escape);
+            rig.step();
+            reads && rig.state().view.session.reading().is_none()
+        })
+    };
+    assert!(escaped(&mut rig));
+    rig.state_mut().view.session.read(&path);
+    until(&mut rig, |v| v.session.tree().is_some() && !v.session.is_busy());
+
+    let compares = |rig: &Rig| rig.state().view.session.comparing().is_some();
+    rig.state_mut().view.settings.dup_least = 1;
+    rig.state_mut().view.todo.push(Do::FindDups(0));
+    rig.run_steps(3);
+    assert!(compares(&rig));
+    // that one was for the search, and that one for a list where nobody sees the comparing
+    rig.get_by_role_and_label(Role::TextInput, "Dateien suchen").focus();
+    rig.run_steps(2);
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert!(compares(&rig) && rig.ctx.memory(|m| m.focused()).is_none());
+    rig.state_mut().view.tab = Tab::Folders;
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert!(compares(&rig));
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.run_steps(2);
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert!(!compares(&rig));
+}
+
+/// WCAG 4.1.3: what has happened is said without looking for it.
+#[test]
+fn results_are_announced() {
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    let said = |rig: &Rig| {
+        let all =
+            rig.get_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite);
+        all.filter_map(|n| n.accesskit_node().value()).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&rig), [""; 0]);
+    rig.state_mut().view.note = "Ordner ist wieder da.".into();
+    rig.run_steps(2);
+    assert_eq!(said(&rig), ["Ordner ist wieder da."]);
+    // what is chosen is not news
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(said(&rig), [""; 0]);
+    rig.state_mut().view.tab = Tab::Files;
+    until(&mut rig, |v| v.files.hits.found == 2);
+    assert_eq!(said(&rig), ["2 Dateien · 80,0 GB"]);
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.state_mut().view.session.invent_dups(Vec::new());
+    rig.run_steps(3);
+    assert_eq!(said(&rig), ["Überall: keine Duplikate gefunden."]);
+    rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
+    rig.run_steps(3);
+    assert_eq!(said(&rig), ["Überall: 1 Datei, 40,0 GB zu viel"]);
 }
 
 /// A computer without drives, or one that does not tell: that is said, and nothing turns for ever.

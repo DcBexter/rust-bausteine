@@ -3,7 +3,9 @@
 use crate::sort::{Key, Sorted};
 use egui::{
     Align2, Color32, CornerRadius, EventFilter, FontId, Id, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind,
-    TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    TextStyle, Ui, WidgetInfo,
+    accesskit::{Live, Role},
+    pos2, vec2,
 };
 use egui_look::{bold, icon, pal, sizes, step};
 
@@ -127,6 +129,14 @@ pub fn spinner(ui: &mut Ui, size: f32) -> Response {
 /// How far something is. It needs a text beside it as its name.
 pub fn progress_bar(ui: &mut Ui, wide: f32, part: f32) -> Response {
     ui.add(egui::ProgressBar::new(part).desired_width(wide).desired_height(10.0).fill(pal(ui).accent))
+}
+
+/// A text about what has happened: programs that read the screen aloud say it as soon as it is there.
+pub fn announce(r: &Response, text: &str) {
+    r.ctx.accesskit_node_builder(r.id, |node| {
+        node.set_value(text);
+        node.set_live(Live::Polite);
+    });
 }
 
 pub fn tab_button(ui: &mut Ui, name: &str, on: bool) -> bool {
