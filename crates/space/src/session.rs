@@ -476,8 +476,8 @@ impl Session {
         self.job = Some((scan::begin(path, what, self.waker()), None));
     }
 
-    /// A question about entries of the tree means nothing once these are read again or brought back, and are others:
-    /// whoever still wants to delete is asked again.
+    /// A question about entries of the tree means nothing once these are read again or brought back, and are others, or
+    /// once there is another question: with a yes to each, all copies of a file could go.
     fn withdraw(&mut self) {
         (self.question, self.asking) = (None, None);
     }
@@ -694,9 +694,10 @@ impl Session {
         ids.into_iter().filter(|&i| !inside(i)).collect()
     }
 
-    /// Prepares the question whether these may go. `News::Asked` tells when it is there.
+    /// Prepares the question whether these may go. `News::Asked` tells when it is there. One that is open is gone then.
     pub fn ask(&mut self, ids: Vec<u32>, way: Way) {
         let Some(tree) = self.tree.clone().filter(|_| !self.is_busy() && !ids.is_empty()) else { return };
+        self.withdraw();
         let (stays, known) = (self.stays.clone(), self.known.clone());
         // the tree is let go before anyone hears of the question: they want to change it
         self.asking = Some(background::run(move || question(&tree, ids, way, &stays, &known), self.waker()));
@@ -1986,6 +1987,18 @@ mod tests {
         assert_eq!(s.answer(true), None);
         until_ready(&mut s);
         assert!(s.go_ahead().is_some());
+    }
+
+    /// Both would be right by itself, but not one after the other: each says that a copy stays.
+    #[test]
+    fn there_is_only_one_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        let mut s = asked_about_a_copy(&dir);
+        s.ask(["zwei/b", "c"].iter().map(|name| id(&s, &dir, name)).collect(), Way::ForGood);
+        assert!(s.question().is_none() && s.answer(true).is_none() && !s.is_busy());
+        settle(&mut s);
+        assert_eq!(s.question().unwrap().ids.len(), 2);
     }
 
     /// A drive that does not answer holds nobody up: the look at the copies goes on elsewhere, and until it is over nothing
