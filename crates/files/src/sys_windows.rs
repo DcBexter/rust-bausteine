@@ -319,11 +319,15 @@ pub fn marks(attributes: u32, tag: u32) -> Marks {
                 | IO_REPARSE_TAG_HSM
                 | IO_REPARSE_TAG_HSM2
                 | IO_REPARSE_TAG_STORAGE_SYNC
+                | STORAGE_SYNC_FOLDER
                 | IO_REPARSE_TAG_FILE_PLACEHOLDER
                 | IO_REPARSE_TAG_PROJFS
         );
     Marks { is_link, is_cloud: !is_link && (attributes & REMOTE != 0 || (reparse && kept)) }
 }
+
+/// The one of Azure File Sync for folders, which `windows-sys` does not know yet.
+const STORAGE_SYNC_FOLDER: u32 = 0x9000_0027;
 
 /// The content is not on this computer.
 const REMOTE: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
@@ -799,6 +803,9 @@ mod tests {
         assert_eq!(of(0, 0), (true, false, false), "unknown");
         assert_eq!(of(0, 0x9000_601A), (false, true, false), "OneDrive, content is here");
         assert_eq!(of(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0x9000_601A), (false, true, true), "OneDrive, it is not");
+        assert_eq!(of(0, 0x8000_001E), (false, true, false), "a file of Azure File Sync");
+        assert_eq!(of(0, 0x9000_0027), (false, true, false), "a folder of Azure File Sync");
+        assert_eq!(of(0, 0x8000_0013), (false, false, false), "deduplicated by the server");
         assert_eq!(of(0, 0x44), (false, true, false), "a storage program that is not from Microsoft");
         assert_eq!(of(0, IO_REPARSE_TAG_WOF), (false, false, false), "compressed by Windows");
         assert_eq!(of(0, IO_REPARSE_TAG_APPEXECLINK), (false, false, false), "starts an app from the store");
