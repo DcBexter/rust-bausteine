@@ -43,7 +43,7 @@ Ein Tag gilt für alles in diesem Repo:
 - **`feat:`, `fix:` und `perf:`** erhöhen die letzte Zahl. Diese Versionen kommen von selbst in alle Programme.
 - **`feat!:` und `fix!:`** erhöhen die mittlere. Programme müssen angepasst werden.
 
-Die Texte unter „Neu“ und „New“ landen in den Neuerungen der Programme. Nach dem Release nimmt der Ablauf sie in [NEUERUNGEN.md](NEUERUNGEN.md) auf und löscht die einzelnen Dateien.
+Die Texte unter „Neu“ und „New“ landen in den Neuerungen der Programme, die eine der dahinter genannten Crates benutzen. Nach dem Release nimmt der Ablauf sie in [NEUERUNGEN.md](NEUERUNGEN.md) auf und löscht die einzelnen Dateien.
 
 ## Bilder
 
