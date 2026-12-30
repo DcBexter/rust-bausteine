@@ -488,32 +488,27 @@ fn entries(
         let mut info = facts(entry.FileAttributes, tag, entry.EndOfFile, entry.AllocationSize);
         times(&mut info, [entry.LastWriteTime, entry.CreationTime, entry.ChangeTime]);
         let shown = name_of(name, &mut text, &mut exact);
-        if !info.folder && !info.link {
-            // Of compressed and sparse files the listing does not say what they really take up.
-            if entry.FileAttributes & PACKED != 0 {
-                info.on_disk = open_child(dir, shown, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE)
-                    .ok()
-                    .and_then(|file| packed_size(&file))
-                    .unwrap_or(info.on_disk);
-            }
-            if class != FileFullDirectoryInformation {
-                let high = if long { u128::from(rest[10]) << 64 } else { 0 };
-                info.file = volume.file(high | u128::from(rest[9]), entry.EndOfFile, entry.LastWriteTime);
-            }
+        let content = !info.folder && !info.link;
+        // Of compressed and sparse files the listing does not say what they really take up.
+        if content && entry.FileAttributes & PACKED != 0 {
+            info.on_disk = open_child(dir, shown, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE)
+                .ok()
+                .and_then(|file| packed_size(&file))
+                .unwrap_or(info.on_disk);
+        }
+        if content && class != FileFullDirectoryInformation {
+            let high = rest.get(10).filter(|_| long).map_or(0, |&high| u128::from(high) << 64);
+            info.file = volume.file(high | u128::from(rest[9]), entry.EndOfFile, entry.LastWriteTime);
         }
         each(shown, Some(&info))
     })
 }
 
-/// One call per batch, until Windows says there is no more. `each` gets every entry with its name and the memory it
-/// lies in, and returns whether to go on.
-#[allow(clippy::type_complexity)]
-fn batches(
-    dir: &Handle,
-    buf: &mut [u64],
-    class: FILE_INFORMATION_CLASS,
-    each: &mut dyn FnMut(&FILE_FULL_DIR_INFORMATION, &[u16], &[u64]) -> bool,
-) -> Result<(), Failed> {
+/// Gets every entry with its name and the memory it lies in, and returns whether to go on.
+type EachRaw<'a> = dyn FnMut(&FILE_FULL_DIR_INFORMATION, &[u16], &[u64]) -> bool + 'a;
+
+/// One call per batch, until Windows says there is no more.
+fn batches(dir: &Handle, buf: &mut [u64], class: FILE_INFORMATION_CLASS, each: &mut EachRaw<'_>) -> Result<(), Failed> {
     let mut first = true;
     loop {
         let mut io = IO_STATUS_BLOCK::default();
@@ -541,19 +536,23 @@ fn batches(
             return Err(fail(status_error(status)));
         }
         first = false;
-        let mut rest = buf.get(..io.Information.div_ceil(8)).unwrap_or(buf);
-        loop {
-            let Some((entry, name, next)) = entry(rest, class) else {
-                return Err(Failed::Later(io::ErrorKind::InvalidData.into()));
-            };
-            if !is_dot(name) && !each(&entry, name, rest) {
-                return Ok(());
-            }
-            match next {
-                Some(next) => rest = next,
-                None => break,
-            }
+        if !batch(buf.get(..io.Information.div_ceil(8)).unwrap_or(buf), class, each)? {
+            return Ok(());
         }
+    }
+}
+
+/// The entries of one batch. False when `each` wants no more.
+fn batch(mut rest: &[u64], class: FILE_INFORMATION_CLASS, each: &mut EachRaw<'_>) -> Result<bool, Failed> {
+    loop {
+        let Some((entry, name, next)) = entry(rest, class) else {
+            return Err(Failed::Later(io::ErrorKind::InvalidData.into()));
+        };
+        if !is_dot(name) && !each(&entry, name, rest) {
+            return Ok(false);
+        }
+        let Some(next) = next else { return Ok(true) };
+        rest = next;
     }
 }
 

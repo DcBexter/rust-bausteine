@@ -686,6 +686,20 @@ fn real_names_the_place_behind_a_link() {
     unlink(&link);
 }
 
+/// Puts a link to `outside` and a real folder there in turn.
+fn swap_until(done: &AtomicBool, there: &Path, outside: &Path) {
+    let mut link = true;
+    while !done.load(Relaxed) {
+        unlink(there);
+        if link {
+            point_at(there, outside);
+        } else if fs::create_dir(there).is_ok() {
+            let _ = fs::write(there.join("inside.log"), b"x");
+        }
+        link = !link;
+    }
+}
+
 /// While `remove` runs, a folder inside the place is swapped back and forth between a real folder and a link to a
 /// folder outside. Nothing outside may go missing.
 #[test]
@@ -701,19 +715,7 @@ fn swapped_links_during_removal_leave_outside_alone() {
     let swap = dir.join("sub").join("swap");
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for round in 0.. {
-                if done.load(Relaxed) {
-                    break;
-                }
-                unlink(&swap);
-                if round % 2 == 0 {
-                    point_at(&swap, &outside);
-                } else if fs::create_dir(&swap).is_ok() {
-                    let _ = fs::write(swap.join("inside.log"), b"x");
-                }
-            }
-        });
+        scope.spawn(|| swap_until(&done, &swap, &outside));
         let gone = clean(&dir, &|e| !e.is_folder);
         assert!(gone.files >= 4000, "the bulk folders are emptied: {}", gone.files);
         for _ in 0..50 {
