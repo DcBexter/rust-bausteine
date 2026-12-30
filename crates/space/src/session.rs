@@ -860,13 +860,15 @@ impl Session {
         }
         let whole = tree.node(tree.root).alloc;
         let all = gone.contains(&tree.root);
-        if !all {
+        // not what the entries took up: a file that has another name somewhere else still takes it up
+        let left = if all {
+            0
+        } else {
             tree.remove(&gone);
-        }
+            tree.node(tree.root).alloc
+        };
         if !gone.is_empty() {
-            // not what the entries took up: a file that has another name somewhere else still takes it up
-            let freed = if all { whole } else { whole.saturating_sub(tree.node(tree.root).alloc) };
-            report.done = freed_note(gone.len() as u64, freed, way);
+            report.done = freed_note(gone.len() as u64, whole.saturating_sub(left), way);
         } else if report.problems.is_empty() {
             report.done = nothing_deleted();
         }
