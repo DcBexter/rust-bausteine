@@ -276,7 +276,8 @@ pub struct Session {
 
 /// So long the tree is waited for before it is copied.
 const PATIENCE: Duration = Duration::from_secs(1);
-/// So long the drives have to say what became of the copies that stay. A server that is gone does not answer.
+/// So long nobody may say anything about any of the copies that stay. A server that is gone does not answer, but a slow
+/// drive with many of them does.
 const LOOK: Duration = Duration::from_secs(10);
 
 impl Session {
@@ -715,7 +716,8 @@ impl Session {
         }
         let (tree, stop) = (tree.clone(), Arc::new(AtomicBool::new(false)));
         let stopped = stop.clone();
-        let rx = background::run(move || last_copies(tree, there, &parted, stopped), self.waker());
+        let look = Look { is_there: Arc::new(Copy::is_as_before), limit: LOOK, stop: stopped };
+        let rx = background::run(move || last_copies(tree, there, &parted, &look), self.waker());
         deleting.check = Some(Check { rx, stop });
         self.deleting = Some(deleting);
         None
@@ -1058,9 +1060,66 @@ fn question(tree: &Tree, ids: Vec<u32>, way: Way, stays: &Stays, known: &dups::K
     q
 }
 
+/// How the copies that stay are looked at.
+struct Look {
+    is_there: Arc<dyn Fn(&Copy) -> bool + Send + Sync>,
+    /// So long nobody may answer.
+    limit: Duration,
+    /// Nobody wants to know any more.
+    stop: Arc<AtomicBool>,
+}
+
+/// The copies of one group that stay.
+#[derive(Clone, Copy, PartialEq)]
+enum Seen {
+    /// One is there as it was.
+    There,
+    /// None is.
+    Gone,
+    /// Nobody could say it of all of them.
+    Unknown,
+}
+
+impl Look {
+    /// What of these groups is there. Of what is not answered nobody knows, but all other answers count.
+    fn at(&self, groups: &Arc<Vec<Vec<Copy>>>) -> Vec<Seen> {
+        let (tx, rx) = mpsc::channel();
+        let (all, is_there, stop) = (groups.clone(), self.is_there.clone(), self.stop.clone());
+        let one = move |&at: &usize| {
+            for copy in &all[at] {
+                if stop.load(Relaxed) {
+                    return;
+                }
+                let there = is_there(copy);
+                if tx.send((at, there)).is_err() || there {
+                    return;
+                }
+            }
+        };
+        // a drive that does not answer holds these threads, but not this one
+        let places: Vec<usize> = (0..groups.len()).collect();
+        let ended = background::run(move || _ = files::map(&places, &one), || {});
+        let mut open: Vec<usize> = groups.iter().map(Vec::len).collect();
+        let mut seen = vec![Seen::Unknown; groups.len()];
+        // it ends as well when all have answered, and when a thread broke off
+        while let Ok((at, there)) = rx.recv_timeout(self.limit) {
+            open[at] -= 1;
+            if there {
+                seen[at] = Seen::There;
+            } else if open[at] == 0 {
+                seen[at] = Seen::Gone;
+            }
+        }
+        // those that still answer need not go on
+        self.stop.store(true, Relaxed);
+        drop(ended);
+        seen
+    }
+}
+
 /// Divides `going`: with some of them would go the last file with its content, as the copy that was to stay is gone or was
 /// changed since. `parted` are the groups of which some go and others stay.
-fn last_copies(tree: Arc<Tree>, going: Vec<u32>, parted: &[dups::Group], stop: Arc<AtomicBool>) -> Checked {
+fn last_copies(tree: Arc<Tree>, going: Vec<u32>, parted: &[dups::Group], look: &Look) -> Checked {
     let entries: HashSet<u32> = going.iter().copied().collect();
     let copy = |i: u32| {
         let n = tree.node(i);
@@ -1077,21 +1136,16 @@ fn last_copies(tree: Arc<Tree>, going: Vec<u32>, parted: &[dups::Group], stop: A
     // whoever wants to change it need not wait for the drives
     drop(tree);
     let stay = Arc::new(stay);
-    let (copies, stopped) = (stay.clone(), stop.clone());
-    let is_there = move |group: &Vec<Copy>| !stopped.load(Relaxed) && group.iter().any(Copy::is_as_before);
-    let there = background::run(move || files::map(&copies, &is_there), || {}).recv_timeout(LOOK).ok();
-    // nobody waits for the rest any more
-    stop.store(true, Relaxed);
     let mut why = HashMap::new();
-    for (at, (go, stay)) in go.iter().zip(&*stay).enumerate() {
-        let what = match there.as_ref().map(|there| there[at]) {
-            Some(true) => continue,
-            Some(false) => t(
+    for ((go, stay), seen) in go.iter().zip(&*stay).zip(look.at(&stay)) {
+        let what = match seen {
+            Seen::There => continue,
+            Seen::Gone => t(
                 "Die Kopie, die bleiben soll, fehlt oder wurde geändert. Bitte neu einlesen:",
                 "The copy that was to stay is missing or was changed. Please read again:",
             ),
             // one that nobody can say anything about is none
-            None => t(
+            Seen::Unknown => t(
                 "Die Kopie, die bleiben soll, ließ sich nicht prüfen:",
                 "The copy that was to stay could not be checked:",
             ),
@@ -1845,11 +1899,69 @@ mod tests {
         let going = vec![id(&s, &dir, "eins/a")];
         let (lost, parted) = s.known.touched(&tree, &going);
         assert_eq!((lost, parted.len()), (0, 1));
-        let look = || last_copies(tree.clone(), going.clone(), &parted, Arc::default());
+        let look = || last_copies(tree.clone(), going.clone(), &parted, &eye(LOOK, Copy::is_as_before));
         assert_eq!((look().paths, look().held), (vec![dir.join("eins/a")], vec![]));
         ["zwei/b", "c"].iter().for_each(|f| write(dir.join(f), 7));
         let after = look();
         assert!(after.paths.is_empty() && after.ids.is_empty() && after.held[0].1 == dir.join("eins/a"));
+    }
+
+    fn eye(limit: Duration, is_there: impl Fn(&Copy) -> bool + Send + Sync + 'static) -> Look {
+        Look { is_there: Arc::new(is_there), limit, stop: Arc::default() }
+    }
+
+    /// Thirty files in `a` and in `b`, and what may go of those in `a`: names that may, and what is said of the others.
+    fn what_goes(look: &Look) -> (Vec<String>, Vec<(String, String)>) {
+        let mut b = tree::Builder::new(TOP);
+        let [one, two] = ["a", "b"].map(|name| b.add(0, name, tree::Kind::Folder, 0));
+        let mut add = |i: u32, dir| b.add(dir, &format!("{i:02}"), tree::Kind::File(9), 0);
+        let groups: Vec<_> = (0..30).map(|i| dups::Group { size: 9, ids: vec![add(i, one), add(i, two)] }).collect();
+        let going = groups.iter().map(|g| g.ids[0]).collect();
+        let checked = last_copies(Arc::new(b.build()), going, &groups, look);
+        assert_eq!(checked.paths.len(), checked.ids.len());
+        let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+        (
+            checked.paths.iter().map(name).collect(),
+            checked.held.iter().map(|(why, path)| (name(path), why.clone())).collect(),
+        )
+    }
+
+    /// All of them together take many times as long as nobody may answer.
+    #[test]
+    fn a_slow_drive_with_many_copies_is_waited_for() {
+        let one_at_a_time = std::sync::Mutex::new(());
+        let slow = eye(Duration::from_millis(300), move |_| {
+            let _drive = one_at_a_time.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            true
+        });
+        let since = Instant::now();
+        let (goes, held) = what_goes(&slow);
+        assert!(since.elapsed() > slow.limit, "that says nothing: {:?}", since.elapsed());
+        assert_eq!((goes.len(), held), (30, vec![]));
+    }
+
+    /// Without an answer nothing goes, but what was answered counts, whether a drive is silent or a look breaks off.
+    #[test]
+    fn only_what_was_answered_goes() {
+        for breaks in [false, true] {
+            let (end, drive) = mpsc::channel::<()>();
+            let drive = std::sync::Mutex::new(drive);
+            let look = eye(Duration::from_millis(500), move |copy: &Copy| {
+                if copy.path.ends_with("07") {
+                    assert!(!breaks, "on purpose");
+                    _ = drive.lock().unwrap().recv();
+                }
+                !copy.path.ends_with("08")
+            });
+            let (goes, held) = what_goes(&look);
+            drop(end);
+            let why = |name: &str| held.iter().find(|h| h.0 == name).map(|h| &*h.1).unwrap_or_default();
+            assert!(why("07").contains("ließ sich nicht prüfen"), "{breaks}: {held:?}");
+            assert_eq!(goes.len() + held.len(), 30);
+            // of what was not begun when it broke off nobody knows either
+            assert!(breaks || goes.len() == 28 && why("08").contains("fehlt oder wurde geändert"), "{goes:?} {held:?}");
+        }
     }
 
     /// Reading makes other entries out of the same files, and the yes would mean the old ones: it would take something else
