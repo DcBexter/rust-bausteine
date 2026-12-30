@@ -504,14 +504,14 @@ fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -
     start_or_restore(program, exe, if for_all { &[] } else { &moved }, 15, Duration::from_secs(1))
 }
 
-/// Writes the setup, runs it and tells how it ended. It stays the file that was checked until then, also while Windows
-/// asks for the administrator.
+/// Writes the setup, runs it and tells how it ended. Until then it stays the file that was checked.
 fn run_setup(setup: &Path, data: &[u8], args: &[&str]) -> io::Result<Option<i32>> {
     std::fs::write(setup, data)?;
-    let _held = hold(setup, data)?;
+    let held = hold(setup, data)?;
+    let setup = real_path(&held).unwrap_or_else(|| setup.into());
     let mut code = None;
     again(|| {
-        code = Command::new(setup).args(args).status()?.code();
+        code = Command::new(&setup).args(args).status()?.code();
         Ok(())
     })?;
     Ok(code)
@@ -538,6 +538,46 @@ fn hold(file: &Path, content: &[u8]) -> io::Result<std::fs::File> {
     let mut held = held.expect("opened above");
     held.read_to_end(&mut found)?;
     if found == content { Ok(held) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the setup was changed")) }
+}
+
+/// Where an open file is, without links on the way: its folders stay in place while it is open, a link does not. None
+/// where Windows has no such name, as on some drives in memory.
+#[cfg(windows)]
+fn real_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+    // the longest path there is
+    let mut path = vec![0u16; 1 << 15];
+    // SAFETY: the handle is open as long as `file`, the buffer has the length given
+    let length = unsafe {
+        let flags = FILE_NAME_OPENED | VOLUME_NAME_DOS;
+        GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, flags)
+    };
+    let path = path.get(..length as usize).filter(|path| !path.is_empty())?;
+    Some(without_prefix(std::ffi::OsString::from_wide(path).into()))
+}
+
+#[cfg(unix)]
+fn real_path(_: &std::fs::File) -> Option<PathBuf> {
+    None
+}
+
+/// `\\?\C:\…` as `C:\…`, which every program understands. Only a longer one needs it.
+#[cfg(windows)]
+fn without_prefix(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    const LONGEST: usize = 259;
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return path };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => std::ffi::OsString::from(format!("{}:", drive as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            [r"\\".as_ref(), server, r"\".as_ref(), share].into_iter().collect::<std::ffi::OsString>()
+        }
+        _ => return path,
+    };
+    plain.push(path.components().skip(1).collect::<PathBuf>());
+    if plain.encode_wide().count() > LONGEST { path } else { plain.into() }
 }
 
 fn setup_args(for_all: bool, unseen: bool) -> Vec<&'static str> {
@@ -1167,6 +1207,42 @@ mod tests {
         // changed before it was held
         std::fs::write(&setup, "other").unwrap();
         assert_eq!(hold(&setup, NEW).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The setup starts itself again by its path, so that one must not lead over a link.
+    #[cfg(windows)]
+    #[test]
+    fn the_setup_starts_from_its_real_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let (real, link) = (folder.path().join("real"), folder.path().join("link"));
+        std::fs::create_dir_all(real.join("own")).unwrap();
+        let junction = Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &real]).output().unwrap();
+        assert!(junction.status.success());
+        let cmd = std::fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        // the command line it was started with
+        let told = folder.path().join("told.txt");
+        let args = ["/c", "echo", "%cmdcmdline%", ">", &told.to_string_lossy()];
+        run_setup(&link.join("own").join("Setup.exe"), &cmd, &args).unwrap();
+        let told = std::fs::read_to_string(told).unwrap().to_lowercase();
+        assert!(
+            told.contains(r"\real\own\setup.exe") && !told.contains(r"\link\") && !told.contains(r"\\?\"),
+            "{told}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_as_every_program_knows_it() {
+        let long = format!(r"\\?\C:\{}", "folder\\".repeat(40));
+        for (path, want) in [
+            (r"\\?\C:\Temp\Größe\Setup.exe", r"C:\Temp\Größe\Setup.exe"),
+            (r"\\?\UNC\server\share\a\Setup.exe", r"\\server\share\a\Setup.exe"),
+            (r"\\?\Volume{1}\Setup.exe", r"\\?\Volume{1}\Setup.exe"),
+            (r"C:\Setup.exe", r"C:\Setup.exe"),
+            (&long, &long),
+        ] {
+            assert_eq!(without_prefix(path.into()).as_os_str(), want);
+        }
     }
 
     /// `ablauf/test_setup.ps1` builds the setup, installs the version before and says what it expects.
