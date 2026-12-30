@@ -8,7 +8,7 @@
       "allowedVersions": "/^9$/"
     },
     {
-      "description": "Sie bekommt den Schlüssel der GitHub-App (neuerungen.yml), und die CI probiert sie nicht aus: Neue Fassungen mergt ein Mensch. Eigener PR, sonst hielte sie die kleinen Updates mit auf",
+      "description": "Sie bekommt den Schlüssel der GitHub-App (neuerungen.yml), und die CI probiert sie nicht aus: Neue Fassungen mergt ein Mensch, außer bei einer Sicherheitsmeldung (vulnerabilityAlerts in rust.json). Eigener PR, sonst hielte sie die kleinen Updates mit auf",
       "matchManagers": ["github-actions"],
       "matchPackageNames": ["actions/create-github-app-token"],
       "groupName": null,
