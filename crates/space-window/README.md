@@ -62,6 +62,7 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 | Strg+C, Strg+F, F5 | Pfad kopieren, suchen, neu einlesen |
 | Rücktaste | auf der Karte eine Ebene höher |
 | Menütaste, Umschalt+F10 | Menü zur Zeile: zum Fund, vergrößern, im Ordnerbaum zeigen, Ordner neu einlesen |
+| Esc | Einlesen, Vergleichen oder Löschen abbrechen |
 | Tab | zur nächsten Liste oder zum nächsten Knopf |
 
 In der Liste der Dateitypen hebt die Leertaste einen Typ auf der Karte hervor, die Eingabetaste listet seine Dateien auf.
