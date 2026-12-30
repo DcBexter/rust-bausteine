@@ -292,6 +292,9 @@ impl View {
         if tree.node(id).is(CLOUD) {
             line.push_span(t("Cloud, Löschen gilt überall  ", "Cloud, deleting works everywhere  ").yellow());
         }
+        if tree.node(id).is(DENIED) {
+            line.push_span(t("Kein Zugriff  ", "No access  ").yellow());
+        }
         let path = harmless(&tree.path_of(id).display().to_string());
         let room = width.saturating_sub(line.width());
         line.push_span(end_of(path, room).dim());
@@ -394,8 +397,12 @@ impl View {
         let folder = if self.show == Show::Folders { String::new() } else { folder_of(tree, id) };
         // the two share the room, and what one of them leaves is for the other
         let for_folder = if folder.is_empty() { 0 } else { cells(&folder) + 2 };
-        let (name, signs) = entry_name(tree, id);
+        let (name, mut signs) = entry_name(tree, id);
         let for_name = room.saturating_sub(for_folder).max(room * 3 / 5);
+        // too little of the name would be left; the colour and the line above the list say it too
+        if cells(&name).min(8) + cells(&signs) > for_name {
+            signs.clear();
+        }
         let name = middle_out(name, for_name.saturating_sub(cells(&signs))) + &signs;
         let left = room.saturating_sub(cells(&name) + 2);
         line.push_span(if n.is(DENIED) {

@@ -315,6 +315,10 @@ fn nothing_is_cut_off_without_a_sign() {
     for text in ["[3,0 GB] AppData", "Kann gefahrlos weg, 3,0 GB", "System Volume Information", "(kein Zugriff)"] {
         assert!(p.contains(text), "{text}: {p}");
     }
+    // in the narrowest window the name comes first, and the line above says the rest
+    v.at = v.rows.iter().position(|&id| id == locked).unwrap();
+    let p = picture_of(&mut v, 40, 20);
+    assert!(p.contains("System V…rmation") && p.contains("Kein Zugriff"), "{p}");
     v.show(Show::Files);
     press(&mut v, &[KeyCode::Down, KeyCode::Down]);
     let p = picture_of(&mut v, 80, 20);
