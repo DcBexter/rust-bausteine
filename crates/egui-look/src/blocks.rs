@@ -197,13 +197,23 @@ pub fn dialog<R>(ctx: &egui::Context, title: &str, width: f32, content: impl FnO
         .backdrop_color(Color32::from_black_alpha(110))
         .show(ctx, |ui| {
             ui.set_width(width.min(ctx.content_rect().width() - 2.0 * (sizes(ctx).dialog + step::S)));
-            ui.heading(title);
+            let heading = ui.heading(title);
+            name_dialog(ui, &heading);
             ui.add_space(step::S);
             keyboard::begin(ui, true);
             let answer = content(ui);
             keyboard::end(ui);
             answer
         })
+}
+
+/// Tells programs that read the screen aloud what an [`egui::Modal`] of the program's own is called: like its heading,
+/// which stands in `ui` or deeper. [`dialog`] does that by itself.
+pub fn name_dialog(ui: &Ui, heading: &Response) {
+    if let Some(window) = ui.stack().iter().find(|stack| stack.kind() == Some(egui::UiKind::Modal)) {
+        let name = heading.id.accesskit_id();
+        ui.ctx().accesskit_node_builder(window.unique_id, |node| node.set_labelled_by([name]));
+    }
 }
 
 /// The last row of a dialog: first the main button, then the others, Cancel last.
@@ -216,7 +226,10 @@ pub fn buttons<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 mod tests {
     use super::*;
     use crate::{Density, icon, set_up};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
     const ALL: [Density; 3] = [Density::Compact, Density::Normal, Density::Large];
 
@@ -328,7 +341,7 @@ mod tests {
             let outside = answer.response.rect;
             assert!(outside.left() + step::XL <= answer.inner.left() + 0.5, "{outside:?} {:?}", answer.inner);
         });
-        rig.get_by_label("Title");
+        rig.get_by_role_and_label(egui::accesskit::Role::Dialog, "Title");
         // found by the label beside it
         rig.get_by_role_and_label(egui::accesskit::Role::TextInput, "Name").focus();
         rig.run_steps(2);
@@ -394,6 +407,13 @@ mod tests {
         pressed
     }
 
+    /// By its label alone one finds the dialog.
+    fn heading<'a>(rig: &'a Harness, title: &str) -> egui_kittest::Node<'a> {
+        rig.get_all_by_role(egui::accesskit::Role::Label)
+            .find(|label| label.accesskit_node().value().as_deref() == Some(title))
+            .unwrap()
+    }
+
     fn press(rig: &mut Harness, key: egui::Key) {
         rig.key_press(key);
         rig.run_steps(3);
@@ -417,7 +437,7 @@ mod tests {
         assert_eq!(pressed(save, |rig| press(rig, egui::Key::Enter)), ["Save"]);
         // after a click on nothing as well
         let nothing = |rig: &mut Harness| {
-            rig.get_by_label("Title").click();
+            heading(rig, "Title").click();
             rig.run_steps(3);
             assert_eq!(rig.ctx.memory(|memory| memory.focused()), None);
             press(rig, egui::Key::Enter);
@@ -481,7 +501,7 @@ mod tests {
             }
         });
         // a click on nothing: neither has the keyboard any more
-        rig.get_by_label("In front").click();
+        heading(&rig, "In front").click();
         rig.run_steps(3);
         press(&mut rig, egui::Key::Enter);
         press(&mut rig, egui::Key::Enter);
