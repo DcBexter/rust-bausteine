@@ -4,7 +4,9 @@ use crate::keyboard::{self, Kind};
 use crate::{CARD_CORNER, DIALOG_CORNER, Pal, pal, sizes, step, theme};
 use egui::{
     Atom, Button, Color32, Frame, Label, Layout, Margin, Modal, ModalResponse, Response, RichText, Stroke, StrokeKind,
-    Style, TextEdit, TextWrapMode, Ui, Widget, vec2,
+    Style, TextEdit, TextWrapMode, Ui, Widget,
+    accesskit::{Node, Role},
+    vec2,
 };
 
 /// Adds a widget with the style of [`crate::set_up`], changed by `change`, instead of that of the `Ui`.
@@ -157,7 +159,7 @@ pub(crate) fn border(pal: &Pal) -> Color32 {
 }
 
 /// A label and what it is for beside it. All rows of a window have the same column for the labels. It may be empty for
-/// something with a text of its own, such as a checkbox.
+/// something with a text of its own, such as a checkbox. Programs that read the screen aloud say both.
 pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let sizes = sizes(ui.ctx());
     ui.horizontal(|ui| {
@@ -167,10 +169,24 @@ pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> R
             ui.add(Label::new(label).wrap())
         });
         let response = add(ui);
-        // an empty one would take the place of its own name
-        if label.is_empty() { response } else { response.labelled_by(shown.inner.id) }
+        if label.is_empty() {
+            return response;
+        }
+        let own = response.ctx.accesskit_node_builder(response.id, own_name).flatten();
+        // takes the place of its own name
+        let response = response.labelled_by(shown.inner.id);
+        match own {
+            Some(own) => response.accessible_name(format!("{label} {own}")),
+            None => response,
+        }
     })
     .inner
+}
+
+/// The text of a widget. Without one egui takes the tooltip, which is read anyway; only for a button is that its name.
+fn own_name(node: &mut Node) -> Option<String> {
+    let is_text = |name: &&str| node.role() == Role::Button || node.description() != Some(*name);
+    node.label().filter(is_text).map(str::to_owned)
 }
 
 /// A line to type into, with its label.
@@ -589,6 +605,47 @@ mod tests {
             row(ui, "", |ui| ui.checkbox(&mut false, "Look for updates"));
         })
         .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Look for updates");
+    }
+
+    /// The label of the row and the text of what is in it, as name or as value.
+    #[test]
+    fn a_row_and_what_is_in_it_are_read_aloud() {
+        type Part = fn(&mut Ui) -> Response;
+        fn combo(ui: &mut Ui) -> Response {
+            egui::ComboBox::from_id_salt("combo").selected_text("Own").show_ui(ui, |_| {}).response
+        }
+        fn line(ui: &mut Ui) -> Response {
+            ui.text_edit_singleline(&mut String::from("Own"))
+        }
+        let parts: [(&str, Part, Role, &str, Option<&str>); 10] = [
+            ("button", |ui| button(ui, "Own"), Role::Button, "Row Own", None),
+            ("sign", |ui| icon_button(ui, icon::X, "Own"), Role::Button, "Row Own", None),
+            ("checkbox", |ui| ui.checkbox(&mut false, "Own"), Role::CheckBox, "Row Own", None),
+            ("radio", |ui| ui.radio(false, "Own"), Role::RadioButton, "Row Own", None),
+            ("list", combo, Role::ComboBox, "Row", Some("Own")),
+            ("slider", |ui| slider(ui, egui::Slider::new(&mut 5, 0..=9)), Role::Slider, "Row", Some("5")),
+            // egui itself puts both together
+            (
+                "slider, text",
+                |ui| slider(ui, egui::Slider::new(&mut 5, 0..=9).text("Own")),
+                Role::Slider,
+                "Own Row",
+                Some("5"),
+            ),
+            ("field", line, Role::TextInput, "Row", Some("Own")),
+            // a tooltip is read as the description, it is no text of the widget
+            ("list, tooltip", |ui| combo(ui).on_hover_text("Tip"), Role::ComboBox, "Row", Some("Own")),
+            ("field, tooltip", |ui| line(ui).on_hover_text("Tip"), Role::TextInput, "Row", Some("Own")),
+        ];
+        let read = parts.map(|(what, part, role, ..)| {
+            let rig = rig(Density::Normal, |ui| _ = row(ui, "Row", part));
+            let node = rig.get_by_role(role);
+            let node = node.accesskit_node();
+            let value = node.value().or_else(|| node.numeric_value().map(|number| number.to_string()));
+            (what, node.label().unwrap_or_default(), value)
+        });
+        let expected = parts.map(|(what, _, _, name, value)| (what, name.to_owned(), value.map(str::to_owned)));
+        assert_eq!(read, expected);
     }
 
     #[test]
