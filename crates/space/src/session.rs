@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// What a person asked for and the program does. Afterwards it calls what stands beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,11 +180,7 @@ struct Copy {
 
 impl Copy {
     fn is_as_before(&self) -> bool {
-        sys::long_path(&self.path).symlink_metadata().is_ok_and(|now| {
-            let since_1970 = now.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-            let mtime = since_1970.map_or(0, |time| time.as_secs().min(u32::MAX.into()) as u32);
-            now.is_file() && (now.len(), mtime) == (self.size, self.mtime)
-        })
+        sys::size_and_time(&self.path) == Some((self.size, self.mtime))
     }
 }
 

@@ -110,6 +110,12 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     Some((v.f_blocks.saturating_sub(v.f_bfree).saturating_mul(v.f_frsize).saturating_add(free), free))
 }
 
+/// Size of a file and when it was written, in seconds since 1970. `None` for a folder or link, and when nobody can say.
+pub fn size_and_time(path: &Path) -> Option<(u64, u32)> {
+    let about = path.symlink_metadata().ok().filter(|m| m.is_file())?;
+    Some((about.len(), about.mtime().clamp(0, u32::MAX.into()) as u32))
+}
+
 /// Year, month and day where this computer stands, from seconds since 1970.
 pub fn local_date(seconds: u32) -> (i32, u32, u32) {
     // SAFETY: zeros are a valid value of this struct of numbers, it and the time live through the call
