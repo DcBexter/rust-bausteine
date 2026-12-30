@@ -265,25 +265,35 @@ mod tests {
     fn drives_on_the_network_come_one_by_one() {
         let drive = |path: &str, free| Drive { path: path.into(), total: 9, free, ..Default::default() };
         let look = |known: &[Drive]| {
-            // Y answers late, X not in time, Z at once
-            let far = [("X", 60_000), ("Y", 300), ("Z", 0)].map(|(path, wait)| {
-                let answer = drive(path, 2);
-                (PathBuf::from(path), move || {
-                    std::thread::sleep(Duration::from_millis(wait));
-                    Some(answer)
-                })
+            // Z answers at once, Y once Z is shown, and X says after that that it is not there
+            let ((x, after_y), (y, after_z), (z, at_once)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+            z.send(()).unwrap();
+            let far = [("X", after_y), ("Y", after_z), ("Z", at_once)].map(|(path, turn): (_, mpsc::Receiver<()>)| {
+                let answer = (path != "X").then(|| drive(path, 2));
+                (PathBuf::from(path), move || turn.recv().ok().and(answer))
             });
             let shown = std::cell::RefCell::new(Vec::new());
-            add_far(vec![drive("C", 2)], far.into(), known, Duration::from_secs(1), |all| {
+            add_far(vec![drive("C", 2)], far.into(), known, Duration::from_secs(60), |all| {
                 let all: Vec<String> = all.iter().map(|d| format!("{}{}", d.path.display(), d.free)).collect();
+                let turn =
+                    |shown: &str, next: &mpsc::Sender<()>| _ = all.contains(&shown.into()).then(|| next.send(()));
+                turn("Z2", &y);
+                turn("Y2", &x);
                 shown.borrow_mut().push(all.join(" "));
             });
             shown.into_inner()
         };
         assert_eq!(look(&[]), ["C2", "C2 Z2", "C2 Y2 Z2", "C2 Y2 Z2"]);
-        // this computer is up to date at once, the others stay until they have answered or the time is over
+        // this computer is up to date at once, the others stay until they have answered or nobody waits any more
         let known = [drive("C", 1), drive("X", 1), drive("Y", 1), drive("Z", 1), drive("W", 1)];
         assert_eq!(look(&known), ["C2 X1 Y1 Z1", "C2 X1 Y1 Z2", "C2 X1 Y2 Z2", "C2 Y2 Z2"]);
+    }
+
+    #[test]
+    fn a_server_that_is_gone_is_not_waited_for() {
+        let (_end, never) = mpsc::channel::<()>();
+        let ask = move || never.recv_timeout(Duration::from_secs(20)).err();
+        assert_eq!(answers(vec![ask], Duration::from_millis(1)).count(), 0);
     }
 
     #[test]

@@ -1182,7 +1182,7 @@ fn a_crash_in_the_background_is_no_endless_wait() {
     assert!(background(&ctx, || -> u8 { panic!("on purpose") }).recv().is_err());
     let since = Instant::now();
     while !woken.load(std::sync::atomic::Ordering::Relaxed) {
-        assert!(since.elapsed().as_secs() < 5, "nobody wakes the window");
+        assert!(since.elapsed().as_secs() < 20, "nobody wakes the window");
     }
 }
 

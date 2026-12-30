@@ -1284,10 +1284,18 @@ mod tests {
             assert!(since.elapsed().as_secs() < 20);
             std::thread::sleep(Duration::from_millis(1));
             all.extend(s.news());
+            in_time(s);
             action = s.go_ahead();
         }
         all.extend(s.news());
         (action, all)
+    }
+
+    /// The program asks right after the copies were looked at, however busy the computer is.
+    fn in_time(s: &mut Session) {
+        if let Some(ready) = s.deleting.as_mut().and_then(|d| d.ready.as_mut()) {
+            ready.at = Instant::now() + LOOK;
+        }
     }
 
     fn write(path: PathBuf, bytes: usize) {
@@ -1944,15 +1952,22 @@ mod tests {
         for late in 1..=LOOKS {
             let mut s = asked_about_a_copy(&dir);
             assert_eq!(s.answer(true), None);
+            let mut woken = Arc::new(AtomicBool::new(false));
             for _ in 0..late {
                 nobody_asks(&mut s);
+                // not the one the look before still has
+                woken = Arc::new(AtomicBool::new(false));
+                let wakes = woken.clone();
+                s.wake = Arc::new(move || wakes.store(true, Relaxed));
                 assert!(s.go_ahead().is_none() && s.going().next().is_none());
             }
             if late < LOOKS {
                 until_ready(&mut s);
+                in_time(&mut s);
                 assert!(matches!(s.go_ahead(), Some(Action::Delete { paths, .. }) if paths == [dir.join("eins/a")]));
                 continue;
             }
+            assert!(woken.load(Relaxed), "nobody would hear of it");
             let news = s.news();
             assert!(!s.is_busy() && s.go_ahead().is_none());
             let [News::Deleted(r)] = &news[..] else { panic!("{news:?}") };
@@ -1986,6 +2001,7 @@ mod tests {
         assert!(matches!(s.news()[..], [News::Asked]) && s.question().unwrap().lost == 1);
         assert_eq!(s.answer(true), None);
         until_ready(&mut s);
+        in_time(&mut s);
         assert!(s.go_ahead().is_some());
     }
 
