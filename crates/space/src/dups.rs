@@ -279,19 +279,33 @@ pub fn start(tree: Arc<Tree>, at_least: u64, wake: impl Fn() + Send + 'static) -
 
 /// As `start`, but compares only the files in the folder `within` and below it.
 pub fn start_in(tree: Arc<Tree>, within: u32, at_least: u64, wake: impl Fn() + Send + 'static) -> Job {
+    start_by(rayon::ThreadPoolBuilder::new, tree, within, at_least, wake)
+}
+
+fn start_by(
+    pool: fn() -> rayon::ThreadPoolBuilder,
+    tree: Arc<Tree>,
+    within: u32,
+    at_least: u64,
+    wake: impl Fn() + Send + 'static,
+) -> Job {
     let p = Arc::new(Progress::default());
     let progress = p.clone();
     let work = move || {
         // a drive with a moving head reads one file after the other
         let threads = if spinning(&tree.path) { 1 } else { 0 };
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+        let pool = pool().num_threads(threads).build();
         let work = || {
             let todo = same_size(&tree, within, at_least);
             // deleting in the meantime would have to copy the tree
             drop(tree);
             find(todo, &progress)
         };
-        pool.map_or_else(|_| Vec::new(), |pool| pool.install(work))
+        match pool {
+            Ok(pool) => pool.install(work),
+            // the system gives no more threads: then those that all share have to do it
+            Err(_) => work(),
+        }
     };
     Job { p, rx: background::run(work, wake) }
 }
@@ -411,6 +425,17 @@ mod tests {
         let found = start_in(t.clone(), b, 1, || {}).rx.recv().unwrap();
         assert_eq!(found.iter().map(|g| (g.size, g.ids.len())).collect::<Vec<_>>(), [(200_000, 2)]);
         assert!(found[0].ids.iter().all(|&i| t.node(i).parent == b));
+    }
+
+    /// The system can refuse more threads, and that does not mean that there are no duplicates.
+    #[test]
+    fn without_threads_of_its_own_it_searches_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        ["a", "b"].iter().for_each(|name| std::fs::write(dir.path().join(name), "gleich").unwrap());
+        let tree = Arc::new(crate::scan::scan(dir.path(), false, &Default::default()).unwrap().tree);
+        let none = || rayon::ThreadPoolBuilder::new().stack_size(usize::MAX / 2);
+        assert!(none().num_threads(1).build().is_err());
+        assert_eq!(start_by(none, tree, 0, 1, || {}).rx.recv().unwrap().len(), 1);
     }
 
     /// Desktop ─ Noten (a, b), Noten-pdfs ─ Klassik (a, b), and one file twice in Klassik only.
