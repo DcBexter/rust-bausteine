@@ -36,5 +36,5 @@
 - `files`: `marks` (Windows) erkennt Verknüpfungen und Cloud-Dateien aus Attributen und Kennung. `mounts` und `Mount::is_network` (Linux) lesen die Mount-Tabelle, `space` benutzt sie mit.
 - **Umstellen, `space`:** Sind Duplikate betroffen, kommt `Action::Delete` erst nach einer Prüfung im Hintergrund, und zwar von `Session::go_ahead`. `Session::stop_delete` bricht ab. Wer eine eigene Ansicht auf `Session` hat, fragt `go_ahead` nach jedem `news`. `News::Deleted` nennt den Grund, wenn etwas bleibt. `search::By` kennt neu `Folder`.
 - **Umstellen, `space-terminal`:** `actions()` auch nach jedem `draw` abholen, nicht nur nach einer Taste. Sonst beginnt das Löschen von Duplikaten erst mit der nächsten Taste.
-- `space-terminal`: Die Tasten `t` und `T` gehören jetzt der Ansicht.
-- Ablauf: `neuerungen_mergen.py` mergt nur noch mit `--mergen`. Die Programme fürs Release entstehen ohne Zwischenspeicher.
+- `space-terminal`: Die Tasten `t` und `T` gehören jetzt der Ansicht. Listen haben eine Zeile mit Spaltenköpfen. Wer die Ansicht im Test mit einem gespeicherten Textbild vergleicht, erzeugt es neu.
+- Ablauf: `neuerungen_mergen.py` mergt nur noch mit `--mergen`. `rust-pakete.yml` baut ohne Zwischenspeicher. Programme mit eigenem Ablauf fürs Release stellen das selbst ein.
