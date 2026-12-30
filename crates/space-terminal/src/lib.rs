@@ -22,10 +22,10 @@ pub use draw::bar;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use space::scan::Drive;
 use space::search::{self, By, Order, Query};
-use space::text::t;
+use space::text::{count, t};
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// More rows than anyone scrolls through; the search finds the others.
@@ -529,20 +529,34 @@ pub fn entry_name(tree: &Tree, id: u32) -> (String, String) {
     (s, signs.into_iter().filter(|sign| n.is(sign.0)).map(|sign| sign.1).collect())
 }
 
+/// Nobody reads more lines, and all of them are made ready for each picture.
+const MOST_LINES: usize = 1000;
+
 /// Each reason once, with the paths it is about.
 fn reasons<'a>(all: impl Iterator<Item = (&'a str, PathBuf)>) -> Vec<(Kind, String)> {
+    let mut places = HashMap::new();
     let mut by: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    let mut left = 0;
     for (why, path) in all {
-        match by.iter_mut().find(|b| b.0 == why) {
-            Some(b) => b.1.push(path),
-            None => by.push((why, vec![path])),
+        let at = *places.entry(why).or_insert(by.len());
+        if at == by.len() {
+            by.push((why, Vec::new()));
         }
+        by[at].1.push(path);
+        left += 1;
     }
     let lines = by.into_iter().flat_map(|(why, paths)| {
         let why = Some((Kind::Why, why.to_string())).filter(|w| !w.1.is_empty());
         why.into_iter().chain(paths.into_iter().map(|p| (Kind::Path, p.display().to_string())))
     });
-    lines.collect()
+    let mut lines: Vec<_> = lines.take(MOST_LINES).collect();
+    // one without its paths says nothing
+    lines.pop_if(|line| line.0 == Kind::Why);
+    left -= lines.iter().filter(|line| line.0 == Kind::Path).count();
+    if left > 0 {
+        lines.push((Kind::Plain, format!("… {} {}", t("und weitere:", "and more:"), count(left as u64))));
+    }
+    lines
 }
 
 /// All keys of the view and what they do, for a program with a page of its own for them, see [`View::own_help`].

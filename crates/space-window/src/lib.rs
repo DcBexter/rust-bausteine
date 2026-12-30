@@ -30,7 +30,7 @@ use sort::{Key as Column, Sorted};
 use space::dups::{Spare, Which};
 use space::map::{self, FREE, Map, Tile};
 use space::search::{self, By, Hits, Order, Query};
-use space::text::{harmless, t};
+use space::text::{count, harmless, t};
 use space::tree::{DIR, GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
 use std::collections::{HashMap, HashSet};
@@ -568,8 +568,14 @@ impl View {
             self.tell(t("Fertig", "Done"), vec![self.note.clone()], false);
         }
         if !report.problems.is_empty() {
-            let lines = report.problems.iter().flat_map(|(why, path)| [path_text(path), why.clone()]);
-            self.tell(title, lines.filter(|l| !l.is_empty()).collect(), true);
+            // nobody reads more
+            const MOST: usize = 100;
+            let lines = report.problems.iter().take(MOST).flat_map(|(why, path)| [path_text(path), why.clone()]);
+            let mut lines: Vec<String> = lines.filter(|l| !l.is_empty()).collect();
+            if let more @ 1.. = report.problems.len().saturating_sub(MOST) {
+                lines.push(format!("… {} {}", t("und weitere:", "and more:"), count(more as u64)));
+            }
+            self.tell(title, lines, true);
         }
     }
 

@@ -296,6 +296,20 @@ fn nothing_is_cut_off_without_a_sign() {
     let data = b.add(0, "AppData", Kind::Folder, 0);
     b.add(data, "x", Kind::File(9 << 30), 0);
     let locked = b.add(0, "System Volume Information", Kind::Folder, 0);
+/// Of duplicates each has a reason of its own, as it names the copy that is missing.
+#[test]
+fn as_many_reasons_as_files_do_not_hold_it_up() {
+    let mut v = invented();
+    let problems = |i| (format!("Die Kopie fehlt: {}", i % 25_000), PathBuf::from(format!("X:/{i}")));
+    v.told(space::Report { done: String::new(), problems: (0..50_000).map(problems).collect() }, "Nicht alles");
+    let lines = &v.message.as_ref().unwrap().lines;
+    let texts: Vec<&str> = lines.iter().map(|l| &*l.1).collect();
+    assert_eq!(texts[..4], ["Die Kopie fehlt: 0", "X:/0", "X:/25000", "Die Kopie fehlt: 1"]);
+    let paths = lines.iter().filter(|l| l.0 == crate::Kind::Path).count();
+    assert_eq!((lines.len(), paths), (1000, 666));
+    assert_eq!(texts[999], "… und weitere: 49.334");
+}
+
     b.flag(locked, space::tree::DENIED);
     let films = b.add(0, "OneDrive", Kind::Folder, 0);
     let photos = b.add(films, "Bilder und Filme von allen Reisen", Kind::Folder, 0);

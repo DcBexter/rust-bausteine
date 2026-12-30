@@ -1105,6 +1105,47 @@ fn names_cannot_deceive() {
 #[test]
 fn a_crash_in_the_background_is_no_endless_wait() {
     let mut rig = shown(sample(), vec2(1000.0, 700.0));
+/// A yes to duplicates first looks at the copies that stay, which is not deleting yet. When it is ended, that is said.
+#[test]
+fn looking_at_the_copies_is_not_called_deleting() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.path().join(name), [1; 9_000]).unwrap();
+    }
+    let path = space::scan::tidy(dir.path().to_str().unwrap());
+    let mut rig = rig(vec2(1000.0, 700.0), Arc::new(nothing_stays), |view| view.session.read(&path));
+    until(&mut rig, |v| v.session.tree().is_some() && !v.session.is_busy());
+    rig.state_mut().view.settings.dup_least = 1;
+    rig.state_mut().view.todo.push(Do::FindDups(0));
+    until(&mut rig, |v| v.session.groups().is_some_and(|g| g.len() == 1));
+    let first = rig.state().view.session.groups().unwrap()[0].ids[0];
+    // the page is drawn before the answer counts, and once more before the program is told
+    let yes = |rig: &mut Rig| {
+        rig.state_mut().view.session.ask(vec![first], Way::ForGood);
+        until(rig, |v| v.session.question().is_some());
+        rig.state_mut().view.todo.push(Do::Answer(true));
+        rig.step();
+    };
+    yes(&mut rig);
+    rig.state_mut().view.todo.push(Do::StopDelete);
+    rig.run_steps(3);
+    rig.get_by_label_contains("Nichts wurde gelöscht.");
+    assert!(rig.state().asked.is_empty() && !rig.state().view.session.is_busy());
+    yes(&mut rig);
+    rig.step();
+    rig.get_by_label("Kopien werden geprüft …");
+}
+
+/// A thousand files with reasons are no better to read than a hundred, and take their time.
+#[test]
+fn a_long_report_says_how_much_is_left_out() {
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    let problems = (0..50_000).map(|i| (format!("Grund {i}"), format!("X:/{i}").into())).collect();
+    rig.state_mut().view.told(space::Report { done: String::new(), problems }, "Nicht alles");
+    let lines = &rig.state().view.message.as_ref().unwrap().lines;
+    assert_eq!((lines.len(), &*lines[199], &*lines[200]), (201, "Grund 99", "… und weitere: 49.900"));
+}
+
     let ctx = rig.ctx.clone();
     rig.state_mut().view.tab = Tab::Files;
     until(&mut rig, |v| v.files.hits.found == 43);

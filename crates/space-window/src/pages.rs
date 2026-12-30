@@ -989,7 +989,7 @@ fn was_read(ctx: &egui::Context, m: &Message) -> bool {
     let sign = if m.bad { icon::WARNING } else { icon::INFO };
     let r = egui_look::dialog(ctx, &format!("{sign}  {}", m.title), 500.0, |ui| {
         ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-            for l in m.lines.iter().take(200) {
+            for l in &m.lines {
                 ui.add(egui::Label::new(l).wrap().selectable(true));
             }
         });
