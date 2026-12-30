@@ -6,8 +6,7 @@ use crate::parts::{
 };
 use crate::parts::{item, name_of, paint_row, path_text, say, short, width};
 use crate::rows::{Rows, reveal_name};
-use crate::sort::Key::{By, Folder, Share};
-use crate::sort::Sorted;
+use crate::sort::Key::{By, Share};
 use crate::{Do, MOST_ROWS, Tab, View, color};
 use egui::accesskit::Role;
 use egui::{
@@ -18,7 +17,7 @@ use egui_look::{bold, context_menu, icon, icon_button, menu_button, pal, sizes, 
 use space::dups::{self, Which};
 use space::map::FREE;
 use space::scan::Drive;
-use space::search::By::{Alloc, Dirs, Files, Name, Size, Time};
+use space::search::By::{Alloc, Dirs, Files, Folder, Name, Size, Time};
 use space::text::{bytes, count, decimal, files, german, harmless, percent, t};
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, Way};
@@ -487,7 +486,7 @@ impl View {
     fn file_cols() -> [Col; 5] {
         [
             (t("Name", "Name"), 0.0, false, By(Name), ""),
-            (t("Ordner", "Folder"), 260.0, false, Folder, ""),
+            (t("Ordner", "Folder"), 260.0, false, By(Folder), ""),
             (t("Belegt", "Allocated"), 82.0, true, By(Alloc), allocated()),
             (t("Geändert", "Modified"), 92.0, true, By(Time), ""),
             (t("Größe", "Size"), 82.0, true, By(Size), content()),
@@ -638,12 +637,11 @@ impl View {
         }
         let (scroll, lines) = (std::mem::take(&mut self.scroll), &self.lines);
         let cols = Self::file_cols();
-        let by_folder = self.lines_by_folder.map(|up| Sorted { key: Folder, up });
         let table = Table {
             name: t("Duplikate", "Duplicates"),
             cols: &cols,
             widths: self.widths.entry("files").or_default(),
-            sorted: by_folder.unwrap_or_else(|| self.session.dup_order().into()),
+            sorted: self.session.dup_order().into(),
             rows: lines.len(),
             at: lines.iter().position(|&l| l == Ok(self.sel.cur)),
             scroll,
@@ -666,11 +664,7 @@ impl View {
         });
         self.list = Some(shown.list);
         if let Some(sorted) = shown.sorted {
-            self.lines_by_folder = (sorted.key == Folder).then_some(sorted.up);
-            match sorted.order() {
-                Some(order) => self.session.sort_dups(order),
-                None => self.make_lines(),
-            }
+            self.session.sort_dups(sorted.order());
             self.scroll = true;
         }
     }

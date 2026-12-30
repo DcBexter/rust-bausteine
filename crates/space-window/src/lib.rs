@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use sort::{Key as Column, Sorted};
 use space::dups::{Spare, Which};
 use space::map::{self, FREE, Map, Tile};
-use space::search::{By, Hits, Order, Query};
+use space::search::{self, By, Hits, Order, Query};
 use space::text::{harmless, t};
 use space::tree::{DIR, GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
@@ -176,8 +176,6 @@ pub struct View {
     files: Files,
     /// A line for each group, then its files.
     lines: Vec<Result<u32, usize>>,
-    /// Those are sorted by the folder of their files, upwards or not, instead of the order the session has them in.
-    lines_by_folder: Option<bool>,
     /// Duplicates are looked for in the folder that was chosen last among the folders, otherwise everywhere.
     dups_in: u32,
     /// The folders to choose duplicates by, as long as that menu is open: too much work for each frame.
@@ -290,7 +288,6 @@ impl View {
             scroll: false,
             files: Files::default(),
             lines: Vec::new(),
-            lines_by_folder: None,
             dups_in: 0,
             spare: None,
             tiles: Tiles::default(),
@@ -515,22 +512,9 @@ impl View {
     fn make_lines(&mut self) {
         let before = if self.tab == Tab::Dups { self.in_front() } else { Vec::new() };
         let groups = self.session.groups().unwrap_or_default();
-        let lines = |g: usize, ids: &[u32]| [Err(g)].into_iter().chain(ids.iter().map(|&i| Ok(i))).collect::<Vec<_>>();
-        self.lines = match (self.lines_by_folder, self.session.tree()) {
-            (Some(up), Some(tree)) => {
-                let places = sort::places(tree);
-                let mut all: Vec<(u32, usize, Vec<u32>)> = Vec::with_capacity(groups.len());
-                for (g, x) in groups.iter().enumerate() {
-                    let mut ids = x.ids.clone();
-                    sort::sort_by_folder(&places, tree, &mut ids, up);
-                    let place = places[tree.node(ids[0]).parent as usize];
-                    all.push((if up { place } else { !place }, g, ids));
-                }
-                all.sort();
-                all.iter().flat_map(|(_, g, ids)| lines(*g, ids)).take(MOST_ROWS).collect()
-            }
-            _ => groups.iter().enumerate().flat_map(|(g, x)| lines(g, &x.ids)).take(MOST_ROWS).collect(),
-        };
+        let lines =
+            groups.iter().enumerate().flat_map(|(at, g)| [Err(at)].into_iter().chain(g.ids.iter().map(|&i| Ok(i))));
+        self.lines = lines.take(MOST_ROWS).collect();
         if self.tab == Tab::Dups {
             let now: HashSet<u32> = self.in_front().into_iter().collect();
             if !now.contains(&self.sel.cur) && before.contains(&self.sel.cur) {
@@ -595,7 +579,7 @@ impl View {
         let mut rows = Vec::new();
         let mut stack = vec![(id, deep)];
         // they come sorted by what they take up
-        let order = self.sorted.order().filter(|&order| order != Order::default());
+        let order = Some(self.sorted.order()).filter(|&order| order != Order::default());
         while let Some((id, deep)) = stack.pop() {
             rows.push((id, deep));
             if self.open.contains(&id) {
@@ -630,8 +614,8 @@ impl View {
         if self.tab != Tab::Files || self.files.rx.is_some() || !std::mem::take(&mut self.files.stale) {
             return;
         }
-        let (query, only, sorted) = (Query::new(&self.files.query), self.files.only, self.files.sorted);
-        self.files.rx = Some(background(ctx, move || sort::files(&tree, &query, only, sorted)));
+        let (query, only, order) = (Query::new(&self.files.query), self.files.only, self.files.sorted.order());
+        self.files.rx = Some(background(ctx, move || search::files(&tree, &query, only, order, MOST_ROWS)));
     }
 
     /// The picture of the tiles for so many pixels. It is made on another thread; until then the last one is shown.
