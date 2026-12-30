@@ -12,12 +12,14 @@ use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, ReadFile,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
+    FILE_READ_ATTRIBUTES, ReadFile,
 };
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
@@ -31,6 +33,10 @@ const ROOT: u64 = 5;
 const BAD_CLUSTERS: u64 = 8;
 /// The content of a file.
 const DATA: u32 = 0x80;
+/// A cloud.
+const CLOUD_TAG: u32 = 0x9000_001A;
+/// No volume is that large, and three such numbers still add up.
+const MOST: u64 = 1 << 62;
 const PIECE: u64 = 4 << 20;
 /// Measured on an NVMe and a SATA drive: more reads at once bring nothing (`read_speed`), and a handle for each of 32
 /// threads was much slower than one for all.
@@ -44,9 +50,14 @@ type Run = (u64, u64, u64);
 /// Something about a file that stands in a further record.
 #[derive(Debug, PartialEq)]
 enum More {
-    Name { parent: u64, name: OsString },
+    Name {
+        parent: u64,
+        name: OsString,
+    },
     Size(u64),
     Alloc(u64),
+    /// The kind of its reparse point.
+    Tag(u32),
 }
 
 #[derive(Default)]
@@ -134,6 +145,21 @@ fn data(name: &[u8], a: &[u8]) -> (Option<u64>, u64) {
     (name.is_empty().then(|| u64_at(a, 48)), u64_at(a, if packed { 64 } else { 40 }))
 }
 
+/// `CLOUD` or `JUNCTION`, by the same rule as in the way over the folders. Without a tag it is a link, but one that a cloud
+/// keeps if the attributes say so: the tag can still come from a further record.
+fn marks(attributes: u32, tag: Option<u32>) -> u8 {
+    // Windows says this one only in listings. The same number stands for extended attributes, which are nothing special
+    let attributes = attributes & !FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    let m = files::marks(attributes, tag.unwrap_or(0));
+    let in_cloud = m.is_cloud || tag.is_none() && files::marks(attributes & !FILE_ATTRIBUTE_REPARSE_POINT, 0).is_cloud;
+    (if in_cloud { CLOUD } else { 0 }) | if m.is_link { JUNCTION } else { 0 }
+}
+
+/// Number of a record. One that is too large for any table is that of none.
+fn short(number: u64) -> u32 {
+    u32::try_from(number).unwrap_or(NONE)
+}
+
 impl Piece {
     fn record(&mut self, r: &mut [u8], number: u64) {
         let flags = u16_at(r, 22);
@@ -146,50 +172,48 @@ impl Piece {
         let mut names = Vec::new();
         // whether the size of the file's own content stands here
         let mut own = false;
+        let (mut attributes_of_it, mut tag) = (0, None);
         for (kind, name, a) in attributes(r) {
             match kind {
                 0x10 => {
                     let c = content(a);
                     n.mtime = seconds(u64_at(c, 8) as i64);
-                    let attr = u32_at(c, 32);
-                    if attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+                    attributes_of_it = u32_at(c, 32);
+                    if attributes_of_it & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
                         n.flags |= HIDDEN;
-                    }
-                    if attr & FILE_ATTRIBUTE_OFFLINE != 0 {
-                        n.flags |= CLOUD;
                     }
                 }
                 0x30 => names.extend(file_name(a)),
                 // the list of broken sectors is as large as the drive, but takes up nothing
                 DATA if number != BAD_CLUSTERS => {
                     let (size, alloc) = data(name, a);
-                    n.alloc += alloc;
+                    n.alloc = n.alloc.saturating_add(alloc);
                     if let Some(s) = size {
-                        n.size += s;
+                        n.size = n.size.saturating_add(s);
                         own = true;
                     }
                 }
-                // a reparse point: one that stands for another place, or one of the 16 kinds for clouds
-                0xC0 => match u32_at(content(a), 0) {
-                    tag if tag & 0x2000_0000 != 0 => n.flags |= JUNCTION,
-                    tag if tag & !0xF000 == 0x9000_001A => n.flags |= CLOUD,
-                    _ => {}
-                },
+                // A reparse point. One that lies outside of the record is not looked up, which would be a read for each
+                // file. It is long, as those of clouds are and those of links are not, and a warning too many does no harm.
+                0xC0 => tag = Some(if a[8] == 0 { u32_at(content(a), 0) } else { CLOUD_TAG }),
                 _ => {}
             }
         }
         if base != 0 {
             let sums = [own.then_some(More::Size(n.size)), (n.alloc > 0).then_some(More::Alloc(n.alloc))];
             let names = names.into_iter().map(|(parent, name)| More::Name { parent, name });
-            self.more.extend(sums.into_iter().flatten().chain(names).map(|m| (base as u32, m)));
+            let more = sums.into_iter().flatten().chain(tag.map(More::Tag)).chain(names);
+            self.more.extend(more.map(|m| (short(base), m)));
             return;
         }
+        let reparse = if tag.is_some() { FILE_ATTRIBUTE_REPARSE_POINT } else { 0 };
+        n.flags |= marks(attributes_of_it | reparse, tag);
         let mut names = names.into_iter();
         let (parent, name) = names.next().unwrap_or((u64::MAX, OsString::new()));
-        n.parent = parent as u32;
+        n.parent = short(parent);
         self.add(number as u32, &name, n);
         for (parent, name) in names {
-            self.add(number as u32, &name, Node { parent: parent as u32, alloc: 0, flags: n.flags | LINK, ..n });
+            self.add(number as u32, &name, Node { parent: short(parent), alloc: 0, flags: n.flags | LINK, ..n });
         }
     }
 
@@ -329,6 +353,17 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// So many clusters in bytes, unless there cannot be as many.
+fn in_bytes(clusters: u64, cluster: u64) -> Option<u64> {
+    clusters.checked_mul(cluster).filter(|&bytes| bytes <= MOST)
+}
+
+/// From clusters. `None` when the numbers cannot be true.
+fn run(from: u64, disk: i64, len: u64, cluster: u64) -> Option<Run> {
+    let disk = in_bytes(u64::try_from(disk).ok()?, cluster)?;
+    Some((in_bytes(from, cluster)?, disk, in_bytes(len, cluster)?))
+}
+
 /// What is to be read: (place in the table, place on the volume, length). Without a bitmap that is all of it.
 fn pieces(runs: &[Run], valid: u64, size: u64, used: Option<&[u8]>) -> Vec<Run> {
     let block = 64 * size;
@@ -379,13 +414,14 @@ fn runs_from_windows(letter: char, cluster: u64) -> Option<Vec<Run>> {
     ioctl(&f, FSCTL_GET_RETRIEVAL_POINTERS, &STARTING_VCN_INPUT_BUFFER { StartingVcn: 0 }, &mut *a).ok()?;
     let mut from = a.head.StartingVcn;
     let list = a.head.Extents.iter().chain(&a.more).take(a.head.ExtentCount as usize);
-    let runs: Vec<Run> = list
+    let runs: Option<Vec<Run>> = list
         .map(|e| {
-            let run = (from as u64 * cluster, e.Lcn as u64 * cluster, (e.NextVcn - from) as u64 * cluster);
+            let run = run(from as u64, e.Lcn, e.NextVcn.checked_sub(from)? as u64, cluster);
             from = e.NextVcn;
             run
         })
         .collect();
+    let runs = runs?;
     (!runs.is_empty()).then_some(runs)
 }
 
@@ -393,7 +429,7 @@ fn runs_from_windows(letter: char, cluster: u64) -> Option<Vec<Run>> {
 fn runs_from_record(r: &[u8], kind: u32, cluster: u64) -> Vec<Run> {
     let mut runs = Vec::new();
     for (_, _, a) in attributes(r).filter(|(k, name, a)| *k == kind && name.is_empty() && a[8] == 1) {
-        let (mut at, mut from, mut lcn) = (u16_at(a, 32) as usize, u64_at(a, 16).wrapping_mul(cluster), 0i64);
+        let (mut at, mut from, mut lcn) = (u16_at(a, 32) as usize, u64_at(a, 16), 0i64);
         while let Some(&head @ 1..) = a.get(at) {
             let (len, off) = ((head & 15) as usize, (head >> 4) as usize);
             let number =
@@ -404,9 +440,10 @@ fn runs_from_record(r: &[u8], kind: u32, cluster: u64) -> Vec<Run> {
             }
             let shift = 64 - 8 * off as u32;
             lcn = lcn.wrapping_add((step << shift) as i64 >> shift);
-            let bytes = count.wrapping_mul(cluster);
-            runs.push((from, (lcn as u64).wrapping_mul(cluster), bytes));
-            from = from.wrapping_add(bytes);
+            let Some(run) = run(from, lcn, count, cluster) else { break };
+            runs.push(run);
+            // both are far below the largest number, or there was no run
+            from += count;
             at += 1 + len + off;
         }
     }
@@ -443,7 +480,7 @@ impl Table {
             }
         };
         let valid = v.MftValidDataLength as u64;
-        if runs.iter().map(|r| r.2).sum::<u64>() < valid {
+        if runs.iter().map(|r| r.2).fold(0, u64::saturating_add) < valid {
             return Err("the table is in too many pieces".into());
         }
         let records = valid / size;
@@ -466,7 +503,7 @@ fn whole(letter: char, t: &Table, p: &Progress) -> Result<Tree, String> {
 }
 
 fn read(volume: &File, todo: &[Run], size: u64, slow: Option<&Mutex<()>>, p: &Progress) -> Result<Vec<Piece>, String> {
-    let next = AtomicUsize::new(0);
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
     let work = || -> Result<Vec<(usize, Piece)>, String> {
         let disk = Reader::new(volume).map_err(|e| e.to_string())?;
         let mut buf = Buffer::new(PIECE as usize);
@@ -475,7 +512,9 @@ fn read(volume: &File, todo: &[Run], size: u64, slow: Option<&Mutex<()>>, p: &Pr
             // a drive with a moving head reads piece after piece, one at a time
             let turn = slow.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let i = next.fetch_add(1, Relaxed);
-            let Some(&(from, at, len)) = todo.get(i).filter(|_| !p.stop.load(Relaxed)) else { return Ok(out) };
+            let Some(&(from, at, len)) = todo.get(i).filter(|_| !p.stop.load(Relaxed) && !failed.load(Relaxed)) else {
+                return Ok(out);
+            };
             let b = buf.get((len as usize).next_multiple_of(4096));
             disk.read(b, len as usize, at)?;
             drop(turn);
@@ -486,13 +525,19 @@ fn read(volume: &File, todo: &[Run], size: u64, slow: Option<&Mutex<()>>, p: &Pr
             let dirs = piece.part.nodes.iter().filter(|n| n.is_dir()).count() as u32;
             p.dirs.fetch_add(dirs, Relaxed);
             p.files.fetch_add(piece.part.nodes.len() as u32 - dirs, Relaxed);
-            p.bytes.fetch_add(piece.part.nodes.iter().map(|n| n.alloc).sum(), Relaxed);
+            p.bytes.fetch_add(piece.part.nodes.iter().map(|n| n.alloc).fold(0, u64::saturating_add), Relaxed);
             p.done.fetch_max(((i + 1) * 1000 / todo.len()) as u32, Relaxed);
             out.push((i, piece));
         }
     };
+    let one = || {
+        let done = catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err("a thread failed".into()));
+        // the folders are read then, and nobody needs the rest of the table
+        failed.fetch_or(done.is_err(), Relaxed);
+        done
+    };
     let results: Vec<_> = std::thread::scope(|s| {
-        let all: Vec<_> = (0..THREADS).map(|_| s.spawn(work)).collect();
+        let all: Vec<_> = (0..THREADS).map(|_| s.spawn(one)).collect();
         all.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("a thread failed".into()))).collect()
     });
     let mut pieces = Vec::with_capacity(todo.len());
@@ -527,12 +572,13 @@ fn join(mut pieces: Vec<Piece>, records: usize, path: String) -> Result<Tree, St
             numbers.push(r);
         }
     }
-    // links know the size of their file only now, and parents are still record numbers
+    // links know the size and marks of their file only now, and parents are still record numbers
     let mut names = Vec::new();
     for i in 0..all.nodes.len() {
         let first = at(numbers[i] as u64);
         if all.nodes[i].is(LINK) && first != NONE {
-            all.nodes[i].size = all.nodes[first as usize].size;
+            let n = all.nodes[first as usize];
+            (all.nodes[i].size, all.nodes[i].flags) = (n.size, n.flags | LINK);
             names.extend([(numbers[i] as u64, first), (numbers[i] as u64, i as u32)]);
         }
     }
@@ -560,13 +606,17 @@ fn add_more(all: &mut Part, i: usize, m: More) -> bool {
     let n = &mut all.nodes[i];
     match m {
         More::Size(s) => n.size = n.size.max(s),
-        More::Alloc(a) => n.alloc += a,
+        More::Alloc(a) => n.alloc = n.alloc.saturating_add(a),
+        More::Tag(tag) => {
+            let remote = if n.is(CLOUD) { FILE_ATTRIBUTE_OFFLINE } else { 0 };
+            n.flags = n.flags & !(CLOUD | JUNCTION) | marks(FILE_ATTRIBUTE_REPARSE_POINT | remote, Some(tag));
+        }
         More::Name { parent, name } if n.parent == NONE => {
-            n.parent = parent as u32;
+            n.parent = short(parent);
             all.set_name(i, &name);
         }
         More::Name { parent, name } => {
-            let link = Node { parent: parent as u32, alloc: 0, flags: n.flags | LINK, ..*n };
+            let link = Node { parent: short(parent), alloc: 0, flags: n.flags | LINK, ..*n };
             all.add(&name, link);
             return true;
         }
@@ -901,10 +951,86 @@ mod tests {
         );
     }
 
+    /// Reads these records as the table of a drive.
+    fn tree_of(records: &[Vec<u8>]) -> Result<Tree, String> {
+        let pieces = records.chunks(3).enumerate().map(|(at, some)| {
+            let mut piece = Piece::default();
+            some.iter().enumerate().for_each(|(i, r)| piece.record(&mut r.clone(), (at * 3 + i) as u64));
+            piece
+        });
+        join(pieces.collect(), records.len(), "C:\\".into())
+    }
+
+    /// The first attribute of every record, as far as it counts here.
+    fn standard(r: Rec, attributes: u32) -> Rec {
+        let mut c = vec![0; 48];
+        c[32..36].copy_from_slice(&attributes.to_le_bytes());
+        r.resident(0x10, &c)
+    }
+
+    /// The mark must not depend on where NTFS had room for it. That of files says what a cloud keeps.
+    #[test]
+    fn clouds_and_links_are_known_wherever_that_stands() {
+        const REPARSE: u32 = 0x400;
+        const CLOUD_TAG: u32 = 0x9000_601A;
+        const LINK_TAG: u32 = 0xA000_0003;
+        let mut outside = vec![0; 56];
+        (outside[0], outside[24]) = (1, 64);
+        outside.extend([0x11, 1, 3, 0]);
+        let here = |name: &str, attributes| standard(Rec::new(1, 0), attributes).name(5, name, 0);
+        let tag = |tag: u32| tag.to_le_bytes();
+        let mut t = table()[..6].to_vec();
+        for (r, want) in [
+            (here("resident", REPARSE).resident(0xC0, &tag(CLOUD_TAG)), CLOUD),
+            (here("outside of the record", REPARSE).attr(0xC0, &outside), CLOUD),
+            (here("junction", REPARSE).resident(0xC0, &tag(LINK_TAG)), JUNCTION),
+            (here("only the attribute says it", 0x40_0000), CLOUD),
+            (here("a storage program", REPARSE).resident(0xC0, &tag(0xC000_0004)), CLOUD),
+            (here("compressed by Windows", REPARSE).resident(0xC0, &tag(0x8000_0017)), 0),
+            (here("plain", 0x20), 0),
+            (here("with extended attributes", 0x4_0000), 0),
+            (here("nobody knows", REPARSE), JUNCTION),
+        ] {
+            t.push(r.done());
+            let tree = tree_of(&t).unwrap();
+            let last = *tree.kids(tree.root).iter().max().unwrap();
+            assert_eq!(tree.node(last).flags & (CLOUD | JUNCTION), want, "{}", tree.name(last));
+        }
+        // in a further record, before and after the one it belongs to, with a second name there and here
+        for (further, want) in [
+            (Rec::new(1, 7).resident(0xC0, &tag(CLOUD_TAG)), CLOUD),
+            (Rec::new(1, 7).attr(0xC0, &outside), CLOUD),
+            (Rec::new(1, 7).resident(0xC0, &tag(LINK_TAG)), JUNCTION),
+        ] {
+            let further = further.name(5, "drei", 0).done();
+            let base = here("eins", REPARSE).name(5, "zwei", 0).done();
+            let tree = tree_of(&[&table()[..6], &[further, base]].concat()).unwrap();
+            let marks: Vec<u8> =
+                tree.kids(tree.root).iter().map(|&i| tree.node(i).flags & (CLOUD | JUNCTION)).collect();
+            assert_eq!(marks, [want; 3]);
+        }
+    }
+
+    /// When one thread cannot read on, the folders are read anyway, and nobody needs the rest of the table.
+    #[test]
+    fn a_failed_read_ends_it_for_all() {
+        const LEN: u64 = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mft");
+        std::fs::write(&file, vec![0; LEN as usize]).unwrap();
+        let mut todo = vec![(0, 0, LEN); 4000];
+        // behind the end of the volume
+        todo[0].1 = 4 * LEN;
+        let p = Progress::default();
+        assert!(read(&File::open(&file).unwrap(), &todo, 1024, None, &p).is_err());
+        assert!(p.done.into_inner() < 900);
+    }
+
     #[test]
     fn damaged_records_do_no_harm() {
-        let whole = Rec::new(1, 0).name(5, "a", 0).data("", 1, 1, None, &[]).done();
-        for i in 0..200 {
+        let whole =
+            Rec::new(1, 0).name(5, "a", 0).data("", 1, 1, None, &[]).data("b", 1, 1, None, &[0x11, 1, 3, 0]).done();
+        for i in 0..whole.len() {
             for v in [0, 1, 0x7F, 0xFF] {
                 let mut r = whole.clone();
                 r[i] = v;
@@ -912,5 +1038,85 @@ mod tests {
                 runs_from_record(&r, DATA, 4096);
             }
         }
+        // each stream could be, but not both on one drive
+        let huge = |r: Rec, name: &str| r.data(name, u64::MAX, u64::MAX, None, &[]);
+        let t = [
+            table(),
+            vec![huge(huge(Rec::new(1, 0).name(5, "x", 0), ""), "b").done(), huge(Rec::new(1, 13), "c").done()],
+        ]
+        .concat();
+        let tree = tree_of(&t).unwrap();
+        assert_eq!(tree.node(tree.root).alloc, u64::MAX);
+    }
+
+    /// Numbers without any sense at every place of a table, always the same ones.
+    #[test]
+    fn a_table_full_of_nonsense_does_no_harm() {
+        let mut state = 7u64;
+        let mut dice = move |below: usize| {
+            // splitmix64
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ z >> 31) % below as u64) as usize
+        };
+        const NUMBERS: [u64; 12] =
+            [0, 1, 5, 8, 24, 0xFF, 1 << 31, u32::MAX as u64, 1 << 48, i64::MAX as u64, 1 << 63, u64::MAX];
+        let mut outside = vec![0; 56];
+        (outside[0], outside[24]) = (1, 64);
+        outside.extend([0x11, 1, 3, 0x21, 1, 1, 0, 0]);
+        let first =
+            standard(Rec::new(1, 0), 6).attr(0x20, &outside).attr(0xB0, &outside).data("", 9, 9, None, &outside[56..]);
+        let base = [
+            table(),
+            vec![
+                standard(Rec::new(1, 0), 0x400).name(6, "wolke", 0).attr(0xC0, &outside).done(),
+                standard(Rec::new(3, 0), 0x400).name(5, "verweis", 0).resident(0xC0, &[3, 0, 0, 0xA0]).done(),
+                first.done(),
+            ],
+        ]
+        .concat();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("table");
+        let (mut trees, mut tables) = (0, 0);
+        for round in 0..3000 {
+            let mut t = base.clone();
+            for _ in 0..1 + dice(12) {
+                let r = dice(t.len());
+                // most of a record is empty
+                let at = 16 + dice(600);
+                match dice(3) {
+                    0 => t[r][at] = dice(256) as u8,
+                    1 => t[r][at / 8 * 8..][..8].copy_from_slice(&NUMBERS[dice(NUMBERS.len())].to_le_bytes()),
+                    _ => t[r][at / 4 * 4..][..4].copy_from_slice(&(NUMBERS[dice(NUMBERS.len())] as u32).to_le_bytes()),
+                }
+            }
+            if let Ok(tree) = tree_of(&t) {
+                trees += 1;
+                let all: Vec<u32> = tree.below(tree.root).collect();
+                assert!(all.len() <= tree.len());
+                assert!(all.iter().all(|&i| tree.path_of(i).starts_with("C:\\")));
+                crate::map::draw(&tree, tree.root, [40, 30], &Default::default());
+            }
+            let last = t.last_mut().unwrap();
+            let runs = runs_from_record(last, DATA, 4096);
+            for used in [None, Some(&[0xE0, 0x1F][..])] {
+                assert!(pieces(&runs, 1 << 20, 1024, used).iter().map(|p| p.2).sum::<u64>() <= 1 << 20);
+            }
+            // through a file, which takes longer
+            if round % 10 == 0 {
+                let mut disk = last.clone();
+                disk.resize(32 << 10, 1);
+                std::fs::write(&file, &disk).unwrap();
+                let file = File::open(&file).unwrap();
+                let disk = Reader::new(&file).unwrap();
+                tables += [[(0, 0, 4096)].to_vec(), runs]
+                    .iter()
+                    .filter(|runs| disk.bitmap(runs, 64, 1024, 4096).is_some())
+                    .count();
+            }
+        }
+        assert!(trees > 1000 && tables > 10, "{trees} trees, {tables} bitmaps: the nonsense never gets far");
     }
 }
