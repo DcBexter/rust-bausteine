@@ -4,7 +4,7 @@ use crate::parts::{
     Col, Table, announce, body, cut, icons, number, progress_bar, share_cell, spinner, swatch, tab_button, text, title,
     usage_bar, weak,
 };
-use crate::parts::{item, paint_row, say, short, width};
+use crate::parts::{item, name_of, paint_row, path_text, say, short, width};
 use crate::rows::{Rows, reveal_name};
 use crate::sort::Key::{By, Folder, Share};
 use crate::sort::Sorted;
@@ -19,7 +19,7 @@ use space::dups::{self, Which};
 use space::map::FREE;
 use space::scan::Drive;
 use space::search::By::{Alloc, Dirs, Files, Name, Size, Time};
-use space::text::{bytes, count, decimal, files, german, percent, t};
+use space::text::{bytes, count, decimal, files, german, harmless, percent, t};
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, Way};
 use std::sync::Arc;
@@ -134,7 +134,7 @@ impl View {
         let table = job.p.done.load(Relaxed) as f32 / 1000.0;
         let used = self.session.drives.iter().find(|d| d.path == job.path).map_or(0, Drive::used);
         let done = if table > 0.0 || used == 0 { table } else { (b as f32 / used as f32).min(0.99) };
-        let head = format!("{} {}", job.path.display(), t("wird eingelesen", "is being read"));
+        let head = format!("{} {}", path_text(&job.path), t("wird eingelesen", "is being read"));
         let since = job.since.elapsed().as_secs_f64();
         CentralPanel::default().frame(frame(ui, step::L, step::L)).show(ui, |ui| {
             // look: where the page begins, depending on the height of the window
@@ -216,35 +216,30 @@ impl View {
         let sign = if whole { icon::HARD_DRIVE } else { icon::FOLDER };
         ui.label(RichText::new(sign).font(icons(16.0)).color(p.accent));
         let drive = self.session.drive().cloned();
-        let name = title(drive.as_ref().map_or(tree.path.display().to_string(), Drive::name), 15.0);
+        let name = title(drive.as_ref().map_or_else(|| path_text(&tree.path), drive_name), 15.0);
         let room = ui.available_width() - ui.spacing().item_spacing.x;
         let root = tree.node(tree.root);
+        let unread = self.unread().map_or(0.0, |text| width(ui, text) + ui.spacing().item_spacing.x);
         let Some(d) = drive else {
             let figures = format!("{} · {}", bytes(root.alloc), files(root.files as u64));
-            let unread = self.unread().map_or(0.0, |text| width(ui, text) + ui.spacing().item_spacing.x);
             let room = room - width(ui, &figures) - unread;
-            cut(ui, room, |ui| ui.label(name)).on_hover_text(tree.path.display().to_string());
+            cut(ui, room, |ui| ui.label(name)).on_hover_text(path_text(&tree.path));
             ui.label(figures);
             self.unread_label(ui, tree);
             return;
         };
+        // in a small window that something is missing matters more than how much is used, which the bar shows as well
+        let room = room - unread;
         cut(ui, room * 0.4, |ui| ui.label(name));
-        let text = format!(
-            "{} {} {} · {} {}",
-            bytes(d.used()),
-            t("von", "of"),
-            bytes(d.total),
-            bytes(d.free),
-            t("frei", "free")
-        );
-        usage_bar(
-            ui,
-            vec2((ui.available_width() * 0.28).clamp(60.0, 280.0), 10.0),
-            d.used() as f32 / d.total.max(1) as f32,
-            &text,
-        );
-        let room = ui.available_width();
-        cut(ui, room, |ui| ui.label(text));
+        let free = format!("{} {}", bytes(d.free), t("frei", "free"));
+        let whole = format!("{} {} {} · {free}", bytes(d.used()), t("von", "of"), bytes(d.total));
+        let gap = ui.spacing().item_spacing.x;
+        let room = ui.available_width() - unread - gap;
+        let bar = (room * 0.28).clamp(60.0, 280.0);
+        usage_bar(ui, vec2(bar, 10.0), d.used() as f32 / d.total.max(1) as f32, &whole);
+        let room = room - bar;
+        let text = if width(ui, &whole) <= room { &whole } else { &free };
+        cut(ui, room, |ui| ui.label(text)).on_hover_text(&whole);
         self.unread_label(ui, tree);
     }
 
@@ -320,7 +315,7 @@ impl View {
                 let sign = spinner(ui, high);
                 let found = format!("… {}", files(job.p.files.load(Relaxed) as u64));
                 let room = ui.available_width() - ui.spacing().item_spacing.x - width(ui, &found);
-                sign.labelled_by(cut(ui, room, |ui| ui.label(job.path.display().to_string())).id);
+                sign.labelled_by(cut(ui, room, |ui| ui.label(path_text(&job.path))).id);
                 ui.label(found);
                 return;
             }
@@ -335,7 +330,11 @@ impl View {
                     } else if many == 1
                         && let Some(id) = Self::only_one(&self.sel.ids, tree)
                     {
-                        weak(ui, tree.path_of(id).display().to_string())
+                        // the name at its end matters most
+                        let (path, room) = (path_text(&tree.path_of(id)), ui.available_width());
+                        let end = end_of(&path, |end| width(ui, end) <= room);
+                        ui.add(egui::Label::new(weak(ui, end)).truncate()).on_hover_text(path);
+                        return;
                     } else if many > 0 {
                         weak(ui, format!("{} {}", count(many as u64), t("ausgewählt", "selected")))
                     } else {
@@ -405,11 +404,9 @@ impl View {
                 self.search(ui);
                 ui.spacing_mut().item_spacing.x = step::S;
                 // only its beginning would say nothing
-                if ui.available_width() > 180.0 {
-                    let hint = self.tab_hint(tree);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(weak(ui, hint)).truncate());
-                    });
+                let hint = self.tab_hint(tree);
+                if ui.available_width() >= width(ui, &hint) {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(weak(ui, hint)));
                 }
             });
         });
@@ -420,20 +417,13 @@ impl View {
         let within = self.dups_in != tree.root;
         let hint = match self.tab {
             Tab::Folders if within => {
-                let only = t("„Duplikate“ sucht jetzt nur in", "“Duplicates” now looks only in");
+                let only = t("Duplikate nur in", "Duplicates only in");
                 return format!("{only} {}", quoted(tree, self.dups_in));
             }
-            Tab::Folders => t(
-                "Ordner anklicken, um nur darin nach Duplikaten zu suchen",
-                "Click a folder to look for duplicates only in there",
-            ),
+            Tab::Folders => t("Duplikate nur hier? Ordner anklicken", "Duplicates in one folder? Click it"),
             Tab::Files => t("Zeigt Dateien aus allen Ordnern", "Shows files from all folders"),
-            Tab::Dups if within => {
-                t("Anderer Ordner? Unter „Ordner“ anklicken", "Another folder? Click it under “Folders”")
-            }
-            Tab::Dups => {
-                t("Nur ein Ordner? Erst unter „Ordner“ anklicken", "Just one folder? Click it under “Folders” first")
-            }
+            Tab::Dups if within => t("Anderer Ordner? Unter „Ordner“ wählen", "Another one? Pick it in “Folders”"),
+            Tab::Dups => t("Nur ein Ordner? Unter „Ordner“ wählen", "Just one folder? Pick it in “Folders”"),
         };
         hint.into()
     }
@@ -584,7 +574,7 @@ impl View {
         menu.response.ctx.accesskit_node_builder(menu.response.id, |node| node.set_label(name));
         let (many, size) = dups::spare(groups);
         let place = place(tree, self.session.searched());
-        let text = format!("{place}: {}, {} {}", files(many), bytes(size), t("zu viel", "to spare"));
+        let text = format!("{place}: {}, {} {}", files(many), bytes(size), t("zu viel", "can be freed"));
         // beside the buttons or cut, but not in a line of its own, and not when only its beginning would be left
         let room = ui.available_size_before_wrap().x;
         if room > 60.0 {
@@ -602,7 +592,7 @@ impl View {
         // with one more there would be a third row in a small window, and none of the list
         let narrow = within && ui.available_width() < 480.0;
         let all = if narrow { t("Alles", "All") } else { t("Alles durchsuchen", "Search everything") };
-        let whole = format!("{} {}", t("Vergleicht alle Dateien in", "Compares all files in"), tree.path.display());
+        let whole = format!("{} {}", t("Vergleicht alle Dateien in", "Compares all files in"), path_text(&tree.path));
         if within {
             let name = quoted(tree, self.dups_in);
             let text = if german() { format!("Nur {name} durchsuchen") } else { format!("Search only {name}") };
@@ -610,7 +600,7 @@ impl View {
                 "Vergleicht nur Dateien in diesem Ordner und seinen Unterordnern.",
                 "Compares only files in this folder and the folders in it.",
             );
-            let tip = format!("{}\n{tip}", tree.path_of(self.dups_in).display());
+            let tip = format!("{}\n{tip}", path_text(&tree.path_of(self.dups_in)));
             if first(ui, &text).on_hover_text(tip).clicked() {
                 self.todo.push(Do::FindDups(self.dups_in));
             }
@@ -667,7 +657,7 @@ impl View {
             Err(g) => {
                 let Some(g) = groups.get(g) else { return };
                 let spare = bytes(g.spare());
-                let text = format!("{} × {} · {spare} {}", g.ids.len(), bytes(g.size), t("zu viel", "to spare"));
+                let text = format!("{} × {} · {spare} {}", g.ids.len(), bytes(g.size), t("zu viel", "can be freed"));
                 r.widget_info(|| WidgetInfo::labeled(Role::Row, true, &text));
                 ui.painter().rect_filled(r.rect.shrink2(vec2(0.0, 1.0)), 4.0, pal(ui).card);
                 let at = r.rect.left_center() + vec2(step::S, 0.0);
@@ -767,7 +757,7 @@ impl View {
         way.push(self.tiles.root);
         let last = way.len() - 1;
         let size = body(ui) - 1.0;
-        let name = |i: usize| match tree.name(way[i]) {
+        let name = |i: usize| match name_of(tree, way[i]) {
             n if i == last => title(n, size),
             n => RichText::new(n).size(size),
         };
@@ -817,7 +807,7 @@ impl View {
         let ink = ui.visuals().text_color();
         for &(id, tile) in &map.heads {
             let line = place(tile);
-            let name = format!("{}  {}", tree.name(id), bytes(tree.node(id).alloc));
+            let name = format!("{}  {}", name_of(tree, id), bytes(tree.node(id).alloc));
             let job = short(name, FontId::proportional(11.5), ink, line.width() - 8.0);
             let g = ui.fonts_mut(|f| f.layout_job(job));
             paint.galley(pos2(line.left() + 5.0, line.center().y - g.size().y / 2.0), g, ink);
@@ -910,7 +900,7 @@ impl View {
             let warnings = q.warnings();
             what_goes(ui, &tree, &q.ids, 180.0 - 26.0 * (q.stays.len().min(5) + warnings.len()).min(6) as f32);
             for (id, why) in q.stays.iter().take(5) {
-                let path = tree.path_of(*id).display().to_string();
+                let path = path_text(&tree.path_of(*id));
                 let room = ui.available_width();
                 let whole = |end: &str| format!("{} {end}. {why}", t("Bleibt stehen:", "Stays:"));
                 let text = whole(&end_of(&path, |end| width(ui, whole(end)) <= room));
@@ -952,9 +942,8 @@ impl View {
 
 /// A folder within a text, short enough for a button.
 fn quoted(tree: &Tree, id: u32) -> String {
-    let name = tree.name(id);
-    let short =
-        if name.chars().count() > 20 { name.chars().take(19).chain(['…']).collect() } else { name.into_owned() };
+    let name = name_of(tree, id);
+    let short = if name.chars().count() > 20 { name.chars().take(19).chain(['…']).collect() } else { name };
     format!("{}{short}{}", t("„", "“"), t("“", "”"))
 }
 
@@ -982,7 +971,7 @@ fn mark_menu(ui: &mut Ui, todo: &mut Vec<Do>, tree: &Tree, folders: &[dups::Spar
     ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
         for s in folders.iter().take(50) {
             let path = tree.path_of(s.folder);
-            let below = path.strip_prefix(&tree.path).unwrap_or(&path).display().to_string();
+            let below = path_text(path.strip_prefix(&tree.path).unwrap_or(&path));
             let name = end_of(&below, |end| end.chars().count() <= 45);
             line(ui, &name, &format!("{} · {}", files(s.files), bytes(s.size)), Which::In(s.folder));
         }
@@ -1003,7 +992,7 @@ fn yes_or_no(ui: &mut Ui, for_good: bool) -> Option<bool> {
     let go = if for_good {
         egui_look::danger_button(ui, t("Endgültig löschen", "Delete for good"))
     } else {
-        egui_look::main_button(ui, t("In den Papierkorb", "Recycle"))
+        egui_look::main_button(ui, t("In den Papierkorb", "Move to the recycle bin"))
     };
     let no = egui_look::button(ui, t("Abbrechen", "Cancel"));
     go.clicked().then_some(true).or(no.clicked().then_some(false))
@@ -1014,7 +1003,7 @@ fn what_goes(ui: &mut Ui, tree: &Tree, list: &[u32], high: f32) {
         let part = ScrollArea::vertical().max_height(high).min_scrolled_height(0.0);
         part.auto_shrink([false, true]).show(ui, |ui| {
             for &i in list.iter().take(100) {
-                ui.horizontal(|ui| path_and_size(ui, &tree.path_of(i).display().to_string(), tree.node(i).alloc));
+                ui.horizontal(|ui| path_and_size(ui, &path_text(&tree.path_of(i)), tree.node(i).alloc));
             }
             if list.len() > 100 {
                 ui.label(format!("… {} {}", t("und weitere:", "and more:"), count(list.len() as u64 - 100)));
@@ -1047,14 +1036,18 @@ fn path_and_size(ui: &mut Ui, path: &str, size: u64) {
 
 fn ext_name(tree: &Tree, e: u32) -> String {
     let n = &tree.exts[e as usize].name;
-    if n.is_empty() { t("(ohne Endung)", "(no ending)").into() } else { n.clone() }
+    if n.is_empty() { t("(ohne Endung)", "(no ending)").into() } else { harmless(n) }
+}
+
+fn drive_name(d: &Drive) -> String {
+    harmless(&d.name())
 }
 
 fn drive_card(ui: &mut Ui, d: &Drive) -> bool {
     let p = pal(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
     let free = format!("{} {} {}", bytes(d.free), t("frei von", "free of"), bytes(d.total));
-    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, {free}", d.name())));
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, {free}", drive_name(d))));
     let edge = if r.has_focus() {
         Stroke::new(2.0, p.accent)
     } else {
@@ -1072,7 +1065,7 @@ fn drive_card(ui: &mut Ui, d: &Drive) -> bool {
             ui.label(weak(ui, &free));
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let room = ui.available_width() - width(ui, &d.system) - step::S;
-                cut(ui, room, |ui| ui.label(title(d.name(), 15.0)));
+                cut(ui, room, |ui| ui.label(title(drive_name(d), 15.0)));
                 ui.label(weak(ui, &d.system).small());
             });
         });

@@ -24,12 +24,13 @@ mod sort;
 
 use egui::{Color32, Context, Key, Modifiers, Ui};
 use egui_look::sizes;
+use parts::path_text;
 use serde::{Deserialize, Serialize};
 use sort::{Key as Column, Sorted};
 use space::dups::{Spare, Which};
 use space::map::{self, FREE, Map, Tile};
 use space::search::{By, Hits, Order, Query};
-use space::text::t;
+use space::text::{harmless, t};
 use space::tree::{DIR, GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
 use std::collections::{HashMap, HashSet};
@@ -544,10 +545,8 @@ impl View {
         let Some(q) = self.session.question() else { return };
         if q.ids.is_empty() {
             let tree = self.session.tree().cloned();
-            let lines = q
-                .stays
-                .iter()
-                .filter_map(|(id, why)| Some([tree.as_ref()?.path_of(*id).display().to_string(), why.clone()]));
+            let lines =
+                q.stays.iter().filter_map(|(id, why)| Some([path_text(&tree.as_ref()?.path_of(*id)), why.clone()]));
             let lines = lines.take(20).flatten().collect();
             self.session.answer(false);
             return self.tell(t("Bleibt besser stehen", "Better left alone"), lines, false);
@@ -572,12 +571,12 @@ impl View {
     }
 
     fn told(&mut self, report: space::Report, title: &str) {
-        self.note = report.done;
+        self.note = harmless(&report.done);
         if self.session.tree().is_none() && !self.note.is_empty() {
             self.tell(t("Fertig", "Done"), vec![self.note.clone()], false);
         }
         if !report.problems.is_empty() {
-            let lines = report.problems.iter().flat_map(|(why, path)| [path.display().to_string(), why.clone()]);
+            let lines = report.problems.iter().flat_map(|(why, path)| [path_text(path), why.clone()]);
             self.tell(title, lines.filter(|l| !l.is_empty()).collect(), true);
         }
     }
@@ -1032,7 +1031,7 @@ impl View {
             return format!("{}\n{}", t("Freier Speicher", "Free space"), bytes(free));
         }
         let n = tree.node(id);
-        let mut s = format!("{}\n{}", tree.path_of(id).display(), bytes(n.alloc));
+        let mut s = format!("{}\n{}", path_text(&tree.path_of(id)), bytes(n.alloc));
         if n.is(DIR) {
             s += &format!(" · {}", files(n.files as u64));
         }

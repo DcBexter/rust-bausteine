@@ -1,6 +1,6 @@
 //! What stands in the rows of the lists, and the menu of an entry.
 
-use crate::parts::{ARROW, icons, number, paint_row, say, share_cell, swatch, text};
+use crate::parts::{ARROW, icons, name_of, number, paint_row, path_text, say, share_cell, swatch, text, width};
 use crate::{Chosen, Do, color};
 use egui::accesskit::Role;
 use egui::{Align2, Color32, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
@@ -48,7 +48,7 @@ impl Rows<'_> {
     fn say(&self, r: &Response, id: u32, share: Option<f64>, open: bool) {
         say(r, Role::Row, self.is_chosen(id), || {
             let n = self.tree.node(id);
-            let mut all = vec![self.tree.name(id).into_owned(), bytes(n.alloc)];
+            let mut all = vec![name_of(self.tree, id), bytes(n.alloc)];
             all.extend(share.map(percent));
             if n.is_dir() {
                 all.extend([t("Ordner", "folder").into(), files(n.files as u64)]);
@@ -120,7 +120,7 @@ impl Rows<'_> {
             );
             let size = g.size() + vec2(step::M, 2.0);
             if cell.right() - at.x > size.x + 60.0 {
-                let name = crate::parts::width(ui, tree.name(id)) + 28.0;
+                let name = width(ui, name_of(tree, id)) + 28.0;
                 let x = (at.x + name).min(cell.right() - size.x - step::XS);
                 let pill = Rect::from_min_size(pos2(x, cell.center().y - size.y / 2.0), size);
                 room.max.x = pill.left() - step::XS;
@@ -151,7 +151,7 @@ impl Rows<'_> {
             room.max.x -= 20.0;
         }
         let ink = if n.is(HIDDEN) { weak } else { p.text };
-        let end = text(ui, room, at.x + 20.0, &tree.name(id), ink);
+        let end = text(ui, room, at.x + 20.0, &name_of(tree, id), ink);
         if let Some((sign, what)) = sign {
             let (c, at) = (if n.is(DENIED) { p.warn } else { weak }, pos2(end + 12.0, at.y));
             clip.text(at, Align2::CENTER_CENTER, sign, icons(11.0), c);
@@ -214,7 +214,7 @@ impl Rows<'_> {
         if let Some(&c) = cells.get(1) {
             let path = tree.path_of(n.parent);
             let inside = path.strip_prefix(&tree.path).unwrap_or(&path);
-            text(ui, c, c.left() + step::S, &inside.display().to_string(), weak);
+            text(ui, c, c.left() + step::S, &path_text(inside), weak);
         }
         for (c, s) in cells.iter().skip(2).zip([bytes(n.alloc), date(n.mtime), bytes(n.size)]) {
             number(ui, *c, s, weak);

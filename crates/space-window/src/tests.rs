@@ -252,10 +252,10 @@ fn duplicates_are_looked_for_in_the_chosen_folder() {
         rig.state().view.dups_in
     };
     rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
-    shows(&mut rig, Tab::Folders, "Ordner anklicken, um nur darin");
+    shows(&mut rig, Tab::Folders, "Duplikate nur hier? Ordner anklicken");
     shows(&mut rig, Tab::Dups, "Alles durchsuchen");
     assert_eq!(pick(&mut rig, Tab::Folders, 1, Modifiers::NONE), 1);
-    shows(&mut rig, Tab::Folders, "sucht jetzt nur in „Ordner“");
+    shows(&mut rig, Tab::Folders, "Duplikate nur in „Ordner“");
     // neither a file of another list nor a look at it changes the folder
     assert_eq!(pick(&mut rig, Tab::Dups, 3, Modifiers::NONE), 1);
     shows(&mut rig, Tab::Dups, "Nur „Ordner“ durchsuchen");
@@ -980,6 +980,67 @@ fn what_goes_on_is_named_and_drawn_calmly() {
     rig.state_mut().view.session.undo();
     calm(&mut rig, "Wird aus dem Papierkorb zurückgeholt");
     drop(go);
+}
+
+/// A new line in a name would turn one file of the question into two, and a sign for the direction of writing hides what
+/// kind of file it is.
+#[test]
+fn names_cannot_deceive() {
+    let mut b = Builder::new("X:");
+    let dir = b.add(0, "Ordner\nX:\\fremd", Kind::Folder, 0);
+    for name in ["Rechnung\u{202E}fdp.exe", "a.txt\nX:\\Bilder\\b.\tjpg"] {
+        b.add(dir, name, Kind::File(40 << 30), 0);
+    }
+    let mut rig = shown(b.build(), vec2(1280.0, 800.0));
+    fn texts(shape: &egui::Shape, all: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => all.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, all)),
+            _ => {}
+        }
+    }
+    let check = |rig: &Rig, wanted: &str| {
+        let mut all = Vec::new();
+        rig.output().shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+        all.extend(rig.root().children_recursive().flat_map(|n| {
+            let n = n.accesskit_node();
+            [n.label(), n.value()].into_iter().flatten()
+        }));
+        assert!(all.iter().any(|s| s.contains(wanted)), "{wanted}: {all:?}");
+        // the program itself writes its lines one below the other only between names
+        let bad =
+            |s: &&String| s.contains(['\u{202E}', '\t']) || s.contains("\nX:\\fremd") || s.contains("\nX:\\Bilder");
+        assert_eq!(all.iter().find(bad), None);
+    };
+    let (name, line) = ("Rechnung\u{FFFD}fdp.exe", "a.txt\u{FFFD}X:\\Bilder\\b.\u{FFFD}jpg");
+    rig.state_mut().view.open.insert(1);
+    rig.state_mut().view.rows_stale = true;
+    rig.state_mut().view.dups_in = 1;
+    rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
+    for tab in [Tab::Folders, Tab::Files, Tab::Dups] {
+        rig.state_mut().view.tab = tab;
+        until(&mut rig, |v| tab != Tab::Files || v.files.hits.found == 2);
+        rig.state_mut().view.pick(3, Modifiers::NONE);
+        rig.run_steps(2);
+        check(&rig, name);
+        check(&rig, line);
+    }
+    // copied is what the system calls it
+    rig.state_mut().view.copy_path();
+    let copied = |a: &Action| matches!(a, Action::Copy(path) if path.contains("a.txt\nX:"));
+    assert!(rig.state().view.actions.iter().any(copied));
+    rig.state_mut().view.session.ask(vec![2, 3], Way::ForGood);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.run_steps(3);
+    check(&rig, name);
+    check(&rig, line);
+    rig.state_mut().view.session.answer(false);
+    let path = rig.state().view.session.tree().unwrap().path_of(3);
+    let report = space::Report { done: "b.\tjpg ist wieder da.".into(), problems: vec![("Gesperrt.".into(), path)] };
+    rig.state_mut().view.told(report, "Nicht alles");
+    rig.run_steps(3);
+    check(&rig, line);
+    check(&rig, "b.\u{FFFD}jpg ist wieder da.");
 }
 
 /// Work on another thread may end without an answer. That is said, and the page goes on.

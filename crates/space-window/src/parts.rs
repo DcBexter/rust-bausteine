@@ -8,6 +8,9 @@ use egui::{
     pos2, vec2,
 };
 use egui_look::{bold, icon, pal, sizes, step};
+use space::text::harmless;
+use space::tree::Tree;
+use std::path::Path;
 
 /// So often something is drawn that moves by itself.
 pub const TICK: std::time::Duration = std::time::Duration::from_millis(100);
@@ -52,6 +55,16 @@ pub fn cut(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> Response) -> Re
         add(ui)
     };
     ui.scope(one).inner
+}
+
+/// The name of an entry as it may stand on the screen.
+pub fn name_of(tree: &Tree, id: u32) -> String {
+    harmless(&tree.name(id))
+}
+
+/// A path as it may stand on the screen: a new line in a name would make it look like two.
+pub fn path_text(path: &Path) -> String {
+    harmless(&path.display().to_string())
 }
 
 /// One line that ends with "…" when it does not fit.
