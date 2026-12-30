@@ -440,7 +440,8 @@ impl Session {
         }
     }
 
-    /// Reads a drive or folder. What was there before stays until this is done. Not while something is being deleted.
+    /// Reads a drive or folder. What was there before stays until this is done, only a question that is open is gone. Not
+    /// while something is being deleted.
     pub fn read(&mut self, path: &Path) {
         self.begin(path, What::Whole);
     }
@@ -450,6 +451,7 @@ impl Session {
             return;
         }
         self.stop();
+        self.withdraw();
         if let Some(found) = self.invented.clone() {
             let took = self.took;
             return self.found(found, took);
@@ -459,7 +461,14 @@ impl Session {
         self.job = Some((scan::begin(path, what, self.waker()), None));
     }
 
+    /// A question about entries of the tree means nothing once these are read again and are others: whoever still wants to
+    /// delete is asked again.
+    fn withdraw(&mut self) {
+        (self.question, self.asking) = (None, None);
+    }
+
     /// Reads this folder of the tree again, or everything when it is the root. Several one after the other are queued.
+    /// A question that is open is gone then.
     /// Also for a program that has changed something there by itself: a folder that is gone leaves the tree.
     pub fn read_again(&mut self, id: u32) {
         let all = matches!(self.job, Some((_, None)));
@@ -467,6 +476,7 @@ impl Session {
         if id == tree.root {
             self.read(&tree.path);
         } else if self.invented.is_none() && !tree.node(id).is(JUNCTION) {
+            self.withdraw();
             self.again.push(id);
             self.quiet = false;
             self.next();
@@ -1840,6 +1850,43 @@ mod tests {
         ["zwei/b", "c"].iter().for_each(|f| write(dir.join(f), 7));
         let after = look();
         assert!(after.paths.is_empty() && after.ids.is_empty() && after.held[0].1 == dir.join("eins/a"));
+    }
+
+    /// Reading makes other entries out of the same files, and the yes would mean the old ones: it would take something else
+    /// out of what is shown.
+    #[test]
+    fn reading_withdraws_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        let other = tempfile::tempdir().unwrap();
+        let other = scan::tidy(other.path().to_str().unwrap());
+        (0..7).for_each(|i| write(other.join(format!("{i}")), 9_000));
+        type Read<'a> = &'a dyn Fn(&mut Session);
+        let read: [(&str, Read); 4] = [
+            ("something else", &|s| s.read(&other)),
+            ("all of it", &|s| s.read_again(s.tree().unwrap().root)),
+            ("a folder", &|s| s.read_again(id(s, &dir, "eins"))),
+            ("what is new", &|s| {
+                write(dir.join("eins/neu"), 5);
+                s.go_to(&dir.join("eins/neu"));
+            }),
+        ];
+        for (what, read) in read {
+            // while the question stands there, and while it is still on its way
+            for asked in [true, false] {
+                _ = std::fs::remove_file(dir.join("eins/neu"));
+                let mut s = asked_about_a_copy(&dir);
+                if !asked {
+                    s.answer(false);
+                    s.ask(vec![id(&s, &dir, "eins/a")], Way::ForGood);
+                }
+                read(&mut s);
+                assert!(s.question().is_none() && s.answer(true).is_none(), "{what}, {asked}");
+                let news = settle(&mut s);
+                assert!(s.question().is_none() && !s.is_busy(), "{what}, {asked}: {news:?}");
+                assert!(!news.iter().any(|n| matches!(n, News::Asked)), "{what}, {asked}: {news:?}");
+            }
+        }
     }
 
     /// A program names a file, and nothing was read before.
