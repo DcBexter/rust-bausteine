@@ -41,6 +41,7 @@ fn settle(v: &mut View) {
         assert!(since.elapsed().as_secs() < 20);
         std::thread::sleep(Duration::from_millis(2));
         v.collect();
+        v.actions = v.actions();
     }
 }
 
@@ -609,6 +610,37 @@ fn a_search_ends_behind_the_question() {
     assert!(v.actions().is_empty() && picture(&mut v).contains("keine Datei übrig bleibt: 1"), "{}", picture(&mut v));
     press(&mut v, &[KeyCode::Char('j')]);
     assert_eq!(v.actions().len(), 1);
+}
+
+/// The program only asks what to do after a key, and the next one comes late. By then the copy that was to stay is gone, so
+/// the other one must not go.
+#[test]
+fn a_yes_does_not_wait_for_the_next_key() {
+    let (_keep, dir) = folder();
+    ["a", "b"].iter().for_each(|name| std::fs::write(dir.join(name), vec![1; 9_000]).unwrap());
+    let mut v = view();
+    v.go_to(&dir);
+    settle(&mut v);
+    v.session.find_dups(1);
+    settle(&mut v);
+    let same: Vec<_> = v.session.groups().unwrap().iter().filter(|g| g.size == 9_000).collect();
+    let (one, tree) = (same[0].ids[0], v.session.tree().unwrap());
+    let other = if tree.name(one) == "a" { "b" } else { "a" };
+    v.session.ask(vec![one], Way::ForGood);
+    settle(&mut v);
+    picture(&mut v);
+    v.key(KeyCode::Char('j').into());
+    assert_eq!(v.actions(), []);
+    let since = Instant::now();
+    while since.elapsed().as_millis() < 1200 {
+        std::thread::sleep(Duration::from_millis(100));
+        picture(&mut v);
+    }
+    std::fs::remove_file(dir.join(other)).unwrap();
+    v.key(KeyCode::Down.into());
+    assert_eq!(v.actions(), []);
+    settle(&mut v);
+    assert!(v.actions().is_empty() && !v.session.is_busy() && picture(&mut v).contains("fehlt"), "{}", picture(&mut v));
 }
 
 #[test]

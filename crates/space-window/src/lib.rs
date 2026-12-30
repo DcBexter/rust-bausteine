@@ -335,6 +335,8 @@ impl View {
         if self.session.is_waiting() {
             ui.ctx().request_repaint_after(parts::TICK);
         }
+        // last, as this counts for a moment only
+        self.actions.extend(self.session.go_ahead());
         std::mem::take(&mut self.actions)
     }
 
@@ -428,7 +430,6 @@ impl View {
                 }
             }
         }
-        self.actions.extend(self.session.go_ahead());
         let Some(hits) =
             self.files.rx.as_ref().map(|rx| rx.try_recv()).filter(|hits| *hits != Err(TryRecvError::Empty))
         else {

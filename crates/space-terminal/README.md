@@ -17,7 +17,7 @@ term.draw(|f| view.draw(f, area))?; // auch ohne Taste, solange view.is_waiting(
 if !view.key(key) {
     // die Taste ist für das Programm: q, Tab, Ziffern, und Esc, wenn es nicht mehr weiter zurückgeht
 }
-for action in view.actions() { // auch nach dem Zeichnen ohne Taste: Löschen von Duplikaten beginnt erst nach einer Prüfung
+for action in view.actions() { // auch nach jedem Zeichnen ohne Taste, sonst verfällt die Prüfung vor dem Löschen von Duplikaten
     // wie bei space-window, danach view.session.deleted(…)
 }
 ```

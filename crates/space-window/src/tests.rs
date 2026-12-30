@@ -203,6 +203,32 @@ fn a_session() {
     assert!(rig.state().view.sel.ids.is_empty() && rig.state().view.session.groups().is_none());
 }
 
+/// Another tab is in front, or the window is minimized: nobody shows the view for a while after the yes. By then the copy
+/// that was to stay is gone, so the other one must not go.
+#[test]
+fn a_yes_does_not_wait_for_the_view_to_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = space::scan::tidy(dir.path().to_str().unwrap());
+    ["a", "b"].iter().for_each(|name| std::fs::write(dir.join(name), vec![7; 9_000]).unwrap());
+    let path = dir.clone();
+    let mut rig = rig(vec2(1280.0, 800.0), Arc::new(nothing_stays), |view| view.go_to(&path));
+    until(&mut rig, |v| v.session.tree().is_some());
+    rig.state_mut().view.session.find_dups(1);
+    until(&mut rig, |v| v.session.groups().is_some_and(|g| g.len() == 1));
+    let session = &mut rig.state_mut().view.session;
+    let one = session.groups().unwrap()[0].ids[0];
+    let other = if session.tree().unwrap().name(one) == "a" { "b" } else { "a" };
+    session.ask(vec![one], Way::ForGood);
+    until(&mut rig, |v| v.session.question().is_some());
+    assert_eq!(rig.state_mut().view.session.answer(true), None);
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    std::fs::remove_file(dir.join(other)).unwrap();
+    until(&mut rig, |v| !v.session.is_busy());
+    assert!(!rig.state().asked.iter().any(|a| matches!(a, Action::Delete { .. })), "{:?}", rig.state().asked);
+    let said = rig.state().view.message.as_ref().unwrap();
+    assert!(said.lines[1].contains("fehlt"), "{:?}", said.lines);
+}
+
 /// `X:` ─ Ordner ─ eins.bin 40 GB; zwei.bin, the same; gesperrt; Verweis ─ a junction
 fn small() -> Tree {
     let mut b = Builder::new("X:");

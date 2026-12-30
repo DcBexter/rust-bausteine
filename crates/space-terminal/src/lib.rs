@@ -126,8 +126,10 @@ impl View {
         }
     }
 
-    /// What the person wants the program to do since the last time. To be asked after each key and each `draw`.
+    /// What the person wants the program to do since the last time. To be asked after each key and each `draw`: before
+    /// duplicates go the copies are looked at, which counts for a moment only.
     pub fn actions(&mut self) -> Vec<Action> {
+        self.actions.extend(self.session.go_ahead());
         std::mem::take(&mut self.actions)
     }
 
@@ -187,7 +189,6 @@ impl View {
                 }
             }
         }
-        self.actions.extend(self.session.go_ahead());
     }
 
     fn begin(&mut self) {
