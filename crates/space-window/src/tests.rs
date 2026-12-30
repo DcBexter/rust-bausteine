@@ -976,6 +976,49 @@ fn drives_that_want_administrator_rights() {
     assert_eq!(rig.state().view.session.tree().is_some(), !ask);
 }
 
+/// What could not be read is a link where administrator rights help, and a label everywhere else.
+#[test]
+fn a_click_on_what_was_not_readable_asks_for_rights() {
+    for offered in [false, true] {
+        let mut rig = shown(small(), vec2(900.0, 500.0));
+        rig.state_mut().view.session.offers.elevate = offered;
+        rig.run_steps(2);
+        let could = rig.state().view.session.could_elevate();
+        assert_eq!(could, offered && !space::scan::is_admin());
+        let Some(link) = rig.query_by_role_and_label(Role::Link, "1 Ordner nicht lesbar") else {
+            assert!(!could);
+            continue;
+        };
+        link.click();
+        rig.run_steps(2);
+        assert_eq!(rig.state().asked, [Action::Elevate("X:".into())]);
+    }
+}
+
+/// While the system asks, the page says what it waits for. After a no the tree is there as before.
+#[test]
+fn waiting_for_administrator_rights() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x"), "x").unwrap();
+    let (answer, answers) = std::sync::mpsc::channel::<()>();
+    let answers = std::sync::Mutex::new(answers);
+    let mut rig = rig(vec2(900.0, 500.0), Arc::new(nothing_stays), |view| {
+        view.session.elevated = Some(Arc::new(move |_, _, _| {
+            answers.lock().unwrap().recv().unwrap();
+            None
+        }));
+        view.session.read(dir.path());
+    });
+    until(&mut rig, |v| v.session.tree().is_some() && !v.session.is_busy());
+    rig.state_mut().view.session.read_elevated(dir.path());
+    rig.run_steps(2);
+    rig.get_by_label("Wartet auf die Administratorrechte …");
+    answer.send(()).unwrap();
+    until(&mut rig, |v| !v.session.is_busy());
+    assert!(rig.query_by_label("Wartet auf die Administratorrechte …").is_none());
+    assert!(rig.state().view.session.tree().is_some() && rig.state().view.message.is_none());
+}
+
 /// Opening and closing makes only a few rows. They must be the same as if all were made.
 #[test]
 fn rows_after_opening_and_closing() {

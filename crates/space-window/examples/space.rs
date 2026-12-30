@@ -312,7 +312,7 @@ fn main() -> eframe::Result {
         if let Some(path) = &read {
             view.go_to(path.as_ref());
         } else if !has("--real") {
-            let found = Found { tree: invented(), by_table: false, note: None };
+            let found = Found { tree: invented(), by_table: false, admin: false, note: None };
             view.session.invent(drives(), found.tree, Duration::from_millis(2240));
             view.session.set_marks(marks());
         }

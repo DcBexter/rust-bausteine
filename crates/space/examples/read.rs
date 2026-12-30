@@ -1,4 +1,4 @@
-//! Reads a folder, then searches in it, and prints how long each step took. `--only` stops after reading.
+//! Reads a folder, sends it to itself as a helper would, then searches in it, and prints how long each step took. `--only` stops after reading.
 //! Changes nothing.
 //! Run: cargo run -p space --release --example read -- <folder>
 
@@ -14,13 +14,21 @@ fn main() {
     let since = Instant::now();
     let found = scan::scan(folder.as_ref(), scan::is_admin(), &Default::default());
     let took = since.elapsed().as_millis();
-    let t = match found {
-        Ok(found) => found.tree,
+    let found = match found {
+        Ok(found) => found,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
+    let (mut sent, since) = (Vec::new(), Instant::now());
+    found.send(&mut sent).expect("memory takes everything");
+    let (send, since) = (since.elapsed().as_millis(), Instant::now());
+    let again = scan::Found::receive(&mut &sent[..]).expect("it was just sent");
+    let receive = since.elapsed().as_millis();
+    let t = found.tree;
+    assert_eq!(again.tree.node(again.tree.root).alloc, t.node(t.root).alloc);
+    std::mem::forget(again);
     let n = t.node(t.root);
     if args.next().is_some() {
         println!("{} files, {} folders", n.files, n.dirs);
@@ -28,6 +36,7 @@ fn main() {
     }
     let count = |flag| (0..t.len() as u32).filter(|&i| t.node(i).is(flag)).count();
     println!("read {took} ms: files={} folders={} size={} alloc={}", n.files, n.dirs, n.size, n.alloc);
+    println!("sent {send} ms, received {receive} ms, {}", text::bytes(sent.len() as u64));
     println!(
         "further names={} links={} denied={} in a cloud={}",
         count(tree::LINK),

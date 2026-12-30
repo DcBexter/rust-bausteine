@@ -26,6 +26,7 @@ mod sys;
 pub mod text;
 pub mod tree;
 mod walk;
+mod wire;
 
 pub use files::Way;
 pub use session::*;

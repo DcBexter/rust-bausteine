@@ -150,13 +150,18 @@ impl View {
         let done = if table > 0.0 || used == 0 { table } else { (b as f32 / used as f32).min(0.99) };
         let head = format!("{} {}", path_text(&job.path), t("wird eingelesen", "is being read"));
         let since = job.since.elapsed().as_secs_f64();
+        let so_far = if job.asks && n == 0 && d == 0 && done == 0.0 {
+            t("Wartet auf die Administratorrechte …", "Waiting for the administrator rights …").to_owned()
+        } else {
+            format!("{} · {} {}", files(n as u64), count(d as u64), t("Ordner", "folders"))
+        };
         CentralPanel::default().frame(frame(ui, step::L, step::L)).show(ui, |ui| {
             // look: where the page begins, depending on the height of the window
             ui.add_space(ui.available_height() * 0.28);
             ui.vertical_centered(|ui| {
                 let room = ui.available_width();
                 let head = cut(ui, room, |ui| ui.label(title(head, 20.0))).id;
-                ui.label(format!("{} · {} {}", files(n as u64), count(d as u64), t("Ordner", "folders")));
+                ui.label(so_far);
                 ui.label(weak(ui, format!("{} · {} s", bytes(b), decimal(since, 1))));
                 ui.add_space(step::S);
                 let sign = if done > 0.0 { progress_bar(ui, 360.0, done) } else { spinner(ui, 28.0) };
