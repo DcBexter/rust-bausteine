@@ -198,7 +198,9 @@ struct Checked {
     paths: Vec<PathBuf>,
     ids: Vec<u32>,
     held: Vec<(String, PathBuf)>,
-    /// When the last copy was looked at.
+    /// When the last answer was there. After a wait in vain that is one from the round without the silent ones, see
+    /// `Look::at`. The first answer is older by as long as such a round takes: moments mostly, but many seconds for tens of
+    /// thousands of copies on a slow drive.
     at: Instant,
 }
 
@@ -285,7 +287,8 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// So long nobody may say anything about any of the copies that stay. A server that is gone does not answer, but a slow
 /// drive with many of them does.
 const LOOK: Duration = Duration::from_secs(10);
-/// So long it counts what was seen of them. A window that is not shown, or a program that is busy, comes later.
+/// So long it counts what was seen of them, from `Checked::at` on. A window that is not shown, or a program that is busy,
+/// comes later.
 const FRESH: Duration = Duration::from_secs(1);
 /// So many times they are looked at for one yes.
 const LOOKS: u8 = 3;
@@ -750,9 +753,9 @@ impl Session {
     }
 
     /// `Action::Delete` for the program, once a yes that had to wait is through. To be asked after each [`Session::news`],
-    /// and only by whoever deletes at once: what was seen of the copies counts for a moment only. After that they are
-    /// looked at again, and there is nothing here until the next `wake`. When nobody ever asks in time, nothing is deleted,
-    /// which `News::Deleted` says.
+    /// and only by whoever deletes at once: what was seen of the copies counts for one second from the last answer on,
+    /// however long it took until then. After that they are looked at again, and there is nothing here until the next
+    /// `wake`. When nobody ever asks in time, nothing is deleted, which `News::Deleted` says.
     pub fn go_ahead(&mut self) -> Option<Action> {
         let mut deleting = self.deleting.take_if(|d| d.ready.is_some())?;
         let checked = deleting.ready.take()?;
@@ -1147,26 +1150,34 @@ enum Seen {
 }
 
 impl Look {
-    /// What of these groups is there. Of what is not answered nobody knows, but all other answers count.
+    /// What of these groups is there. Of what is not answered nobody knows, but all other answers count. While somebody
+    /// waited in vain for one, they grew old: then those are asked again without it.
     fn at(&self, groups: &Arc<Vec<Vec<Copy>>>) -> Vec<Seen> {
+        let mut seen = vec![Seen::Unknown; groups.len()];
+        let mut asked: Vec<usize> = (0..groups.len()).collect();
+        while !self.once(groups, &asked, &mut seen) {
+            asked.retain(|&at| seen[at] == Seen::There);
+        }
+        seen
+    }
+
+    /// Asks for some of the groups at the same time. False when one of them is not answered.
+    fn once(&self, groups: &Arc<Vec<Vec<Copy>>>, asked: &[usize], seen: &mut [Seen]) -> bool {
         let (tx, rx) = mpsc::channel();
-        let (all, is_there, stop) = (groups.clone(), self.is_there.clone(), self.stop.clone());
+        let over = Arc::new(AtomicBool::new(false));
+        let (all, is_there, stops) = (groups.clone(), self.is_there.clone(), [self.stop.clone(), over.clone()]);
         let one = move |&at: &usize| {
-            for copy in &all[at] {
-                if stop.load(Relaxed) {
-                    return;
-                }
+            let goes_on = |_: &&Copy| !stops.iter().any(|stop| stop.load(Relaxed));
+            all[at].iter().take_while(goes_on).any(|copy| {
                 let there = is_there(copy);
-                if tx.send((at, there)).is_err() || there {
-                    return;
-                }
-            }
+                tx.send((at, there)).is_err() || there
+            });
         };
         // a drive that does not answer holds these threads, but not this one
-        let places: Vec<usize> = (0..groups.len()).collect();
-        let ended = background::run(move || _ = files::map(&places, &one), || {});
+        let places = asked.to_vec();
+        drop(background::run(move || _ = files::map(&places, &one), || {}));
+        asked.iter().for_each(|&at| seen[at] = Seen::Unknown);
         let mut open: Vec<usize> = groups.iter().map(Vec::len).collect();
-        let mut seen = vec![Seen::Unknown; groups.len()];
         // it ends as well when all have answered, and when a thread broke off
         while let Ok((at, there)) = rx.recv_timeout(self.limit) {
             open[at] -= 1;
@@ -1177,9 +1188,8 @@ impl Look {
             }
         }
         // those that still answer need not go on
-        self.stop.store(true, Relaxed);
-        drop(ended);
-        seen
+        over.store(true, Relaxed);
+        asked.iter().all(|&at| seen[at] != Seen::Unknown)
     }
 }
 
@@ -2107,58 +2117,109 @@ mod tests {
         Look { is_there: Arc::new(is_there), limit, stop: Arc::default() }
     }
 
-    /// Thirty files in `a` and in `b`, and what may go of those in `a`: names that may, and what is said of the others.
-    fn what_goes(look: &Look) -> (Vec<String>, Vec<(String, String)>) {
+    /// Thirty files in `a` and in `b`, one of them also in `c`, and what may go of those in `a`.
+    fn what_goes(look: &Look) -> Checked {
         let mut b = tree::Builder::new(TOP);
-        let [one, two] = ["a", "b"].map(|name| b.add(0, name, tree::Kind::Folder, 0));
+        let [one, two, three] = ["a", "b", "c"].map(|name| b.add(0, name, tree::Kind::Folder, 0));
         let mut add = |i: u32, dir| b.add(dir, &format!("{i:02}"), tree::Kind::File(9), 0);
-        let groups: Vec<_> = (0..30).map(|i| dups::Group { size: 9, ids: vec![add(i, one), add(i, two)] }).collect();
+        let mut groups: Vec<_> =
+            (0..30).map(|i| dups::Group { size: 9, ids: vec![add(i, one), add(i, two)] }).collect();
+        groups[5].ids.push(add(5, three));
         let going = groups.iter().map(|g| g.ids[0]).collect();
         let checked = last_copies(Arc::new(b.build()), going, &groups, look);
         assert_eq!(checked.paths.len(), checked.ids.len());
-        let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
-        (
-            checked.paths.iter().map(name).collect(),
-            checked.held.iter().map(|(why, path)| (name(path), why.clone())).collect(),
-        )
+        assert_eq!(checked.paths.len() + checked.held.len(), 30);
+        checked
     }
 
-    /// All of them together take many times as long as nobody may answer.
+    /// Runs it with more and more time until it is as it should be: a busy computer may stand still for longer than nobody
+    /// may answer, and that says nothing.
+    fn with_time(run: impl Fn(Duration) -> Checked, right: impl Fn(&Checked) -> bool) {
+        let tries = [200, 2_000, 20_000].map(Duration::from_millis);
+        let all = tries.iter().map(|&limit| run(limit));
+        let wrong: Vec<_> = all.take_while(|checked| !right(checked)).map(|c| (c.paths, c.held)).collect();
+        assert!(wrong.len() < tries.len(), "{wrong:?}");
+    }
+
+    /// All of them together take twice as long as nobody may answer.
     #[test]
     fn a_slow_drive_with_many_copies_is_waited_for() {
-        let one_at_a_time = std::sync::Mutex::new(());
-        let slow = eye(Duration::from_millis(300), move |_| {
-            let _drive = one_at_a_time.lock().unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-            true
-        });
-        let since = Instant::now();
-        let (goes, held) = what_goes(&slow);
-        assert!(since.elapsed() > slow.limit, "that says nothing: {:?}", since.elapsed());
-        assert_eq!((goes.len(), held), (30, vec![]));
+        let slow = |limit: Duration| {
+            let one_at_a_time = std::sync::Mutex::new(());
+            let since = Instant::now();
+            let checked = what_goes(&eye(limit, move |_| {
+                let _drive = one_at_a_time.lock().unwrap();
+                std::thread::sleep(limit / 15);
+                true
+            }));
+            assert!(since.elapsed() > limit, "that says nothing");
+            checked
+        };
+        with_time(slow, |checked| checked.held.is_empty());
     }
 
-    /// Without an answer nothing goes, but what was answered counts, whether a drive is silent or a look breaks off.
+    /// What is said of the one of this name that stays after all.
+    fn why<'a>(checked: &'a Checked, name: &str) -> &'a str {
+        checked.held.iter().find(|h| h.1.ends_with(name)).map_or("", |h| &h.0)
+    }
+
+    /// Without an answer nothing goes, but what was answered counts, if it still holds after the wait.
     #[test]
     fn only_what_was_answered_goes() {
-        for breaks in [false, true] {
+        let silent = |limit| {
             let (end, drive) = mpsc::channel::<()>();
-            let drive = std::sync::Mutex::new(drive);
-            let look = eye(Duration::from_millis(500), move |copy: &Copy| {
-                if copy.path.ends_with("07") {
-                    assert!(!breaks, "on purpose");
+            let (drive, first) = (std::sync::Mutex::new(drive), AtomicBool::new(true));
+            let checked = what_goes(&eye(limit, move |copy| {
+                if copy.path.ends_with("07") || copy.path.ends_with("c/05") {
                     _ = drive.lock().unwrap().recv();
                 }
-                !copy.path.ends_with("08")
-            });
-            let (goes, held) = what_goes(&look);
+                // this one is gone when it is asked for again
+                let still = !copy.path.ends_with("09") || first.swap(false, Relaxed);
+                still && !copy.path.ends_with("08") && !copy.path.ends_with("b/05")
+            }));
             drop(end);
-            let why = |name: &str| held.iter().find(|h| h.0 == name).map(|h| &*h.1).unwrap_or_default();
-            assert!(why("07").contains("ließ sich nicht prüfen"), "{breaks}: {held:?}");
-            assert_eq!(goes.len() + held.len(), 30);
-            // of what was not begun when it broke off nobody knows either
-            assert!(breaks || goes.len() == 28 && why("08").contains("fehlt oder wurde geändert"), "{goes:?} {held:?}");
-        }
+            checked
+        };
+        with_time(silent, |checked| {
+            let unknown = ["05", "07"].iter().all(|name| why(checked, name).contains("ließ sich nicht prüfen"));
+            let gone = ["08", "09"].iter().all(|name| why(checked, name).contains("fehlt oder wurde geändert"));
+            unknown && gone && checked.paths.len() == 26
+        });
+    }
+
+    /// Of the others nobody knows either which of them were asked for when it broke off.
+    #[test]
+    fn a_look_that_breaks_off_lets_nothing_unseen_go() {
+        let checked = what_goes(&eye(LOOK, |copy| {
+            assert!(!copy.path.ends_with("07"), "on purpose");
+            !copy.path.ends_with("08")
+        }));
+        assert!(why(&checked, "07").contains("ließ sich nicht prüfen"), "{:?}", checked.held);
+        assert!(!checked.paths.iter().any(|path| path.ends_with("08")));
+    }
+
+    /// The age counts from the last answer, and after a wait in vain nobody asks on.
+    #[test]
+    fn a_look_has_an_end() {
+        let last = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let seen = last.clone();
+        let checked = what_goes(&eye(LOOK, move |_| {
+            *seen.lock().unwrap() = Instant::now();
+            true
+        }));
+        assert!(checked.at >= *last.lock().unwrap());
+
+        let ((end, drive), (tx, asked)) = (mpsc::channel::<()>(), mpsc::channel());
+        let drive = std::sync::Mutex::new(drive);
+        let look = eye(Duration::ZERO, move |_| {
+            tx.send(()).unwrap();
+            _ = drive.lock().unwrap().recv();
+            true
+        });
+        assert!(what_goes(&look).paths.is_empty());
+        drop((end, look));
+        // until the last thread is through
+        assert!(asked.iter().count() < 30);
     }
 
     /// Reading makes other entries out of the same files, and the yes would mean the old ones: it would take something else
