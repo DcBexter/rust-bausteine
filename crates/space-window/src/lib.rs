@@ -20,13 +20,15 @@
 mod pages;
 mod parts;
 mod rows;
+mod sort;
 
 use egui::{Color32, Context, Key, Modifiers, Ui};
 use egui_look::sizes;
 use serde::{Deserialize, Serialize};
+use sort::{Key as Column, Sorted};
 use space::dups::{Spare, Which};
 use space::map::{self, FREE, Map, Tile};
-use space::search::{self, Hits, Order, Query};
+use space::search::{By, Hits, Order, Query};
 use space::text::t;
 use space::tree::{DIR, GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
@@ -116,7 +118,7 @@ struct Files {
     query: String,
     only: Option<u32>,
     hits: Hits,
-    order: Order,
+    sorted: Sorted,
     focus: bool,
     rx: Option<mpsc::Receiver<Hits>>,
     stale: bool,
@@ -167,20 +169,24 @@ pub struct View {
     open: HashSet<u32>,
     rows: Vec<(u32, u16)>,
     rows_stale: bool,
-    order: Order,
+    sorted: Sorted,
     scroll: bool,
     files: Files,
     /// A line for each group, then its files.
     lines: Vec<Result<u32, usize>>,
+    /// Those are sorted by the folder of their files, upwards or not, instead of the order the session has them in.
+    lines_by_folder: Option<bool>,
     /// Duplicates are looked for in the folder that was chosen last among the folders, otherwise everywhere.
     dups_in: u32,
     /// The folders to choose duplicates by, as long as that menu is open: too much work for each frame.
     spare: Option<Vec<Spare>>,
     tiles: Tiles,
     only: Option<u32>,
-    /// For each type its colour, and the types in the order of what they take up.
+    /// For each type its colour.
     colors: Vec<[u8; 3]>,
+    /// The types as they stand in their list.
     types: Vec<u32>,
+    types_sorted: Sorted,
     /// The list of types, when its keys are asked for, and the type they are at.
     type_list: Option<egui::Id>,
     type_cur: u32,
@@ -268,16 +274,18 @@ impl View {
             open: HashSet::new(),
             rows: Vec::new(),
             rows_stale: true,
-            order: Order::default(),
+            sorted: Sorted::default(),
             scroll: false,
             files: Files::default(),
             lines: Vec::new(),
+            lines_by_folder: None,
             dups_in: 0,
             spare: None,
             tiles: Tiles::default(),
             only: None,
             colors: Vec::new(),
             types: Vec::new(),
+            types_sorted: Sorted::default(),
             type_list: None,
             type_cur: NONE,
             type_moved: (false, false),
@@ -419,7 +427,7 @@ impl View {
     fn begin(&mut self) {
         let Some(tree) = self.session.tree().cloned() else { return };
         self.open = HashSet::from([tree.root]);
-        self.files = Files { order: self.files.order, ..Default::default() };
+        self.files = Files { sorted: self.files.sorted, ..Default::default() };
         self.tiles = Tiles { root: tree.root, tex: self.tiles.tex.take(), ..Default::default() };
         (self.only, self.scroll, self.sel.was_at, self.type_cur) = (None, false, 0, NONE);
         self.dups_in = tree.root;
@@ -462,15 +470,45 @@ impl View {
         for (&e, &c) in self.types.iter().filter(|&&e| e as usize >= known && !ext(e).name.is_empty()).zip(free) {
             self.colors[e as usize] = c;
         }
+        self.sort_types();
         (self.rows_stale, self.files.stale) = (true, true);
         self.make_lines();
     }
 
+    fn sort_types(&mut self) {
+        let Some(tree) = self.session.tree() else { return };
+        let ext = |e: &u32| &tree.exts[*e as usize];
+        let up = self.types_sorted.up;
+        self.types.sort_by(|a, b| {
+            let (x, y) = (ext(a), ext(b));
+            let order = match self.types_sorted.key {
+                Column::By(By::Name) => x.name.cmp(&y.name),
+                Column::By(By::Files) => x.files.cmp(&y.files),
+                _ => x.alloc.cmp(&y.alloc),
+            };
+            (if up { order } else { order.reverse() }).then_with(|| y.files.cmp(&x.files)).then(a.cmp(b))
+        });
+    }
+
     fn make_lines(&mut self) {
         let before = if self.tab == Tab::Dups { self.in_front() } else { Vec::new() };
-        let groups = self.session.groups().unwrap_or_default().iter().enumerate();
-        let lines = groups.flat_map(|(g, x)| std::iter::once(Err(g)).chain(x.ids.iter().map(|&i| Ok(i))));
-        self.lines = lines.take(MOST_ROWS).collect();
+        let groups = self.session.groups().unwrap_or_default();
+        let lines = |g: usize, ids: &[u32]| [Err(g)].into_iter().chain(ids.iter().map(|&i| Ok(i))).collect::<Vec<_>>();
+        self.lines = match (self.lines_by_folder, self.session.tree()) {
+            (Some(up), Some(tree)) => {
+                let places = sort::places(tree);
+                let mut all: Vec<(u32, usize, Vec<u32>)> = Vec::with_capacity(groups.len());
+                for (g, x) in groups.iter().enumerate() {
+                    let mut ids = x.ids.clone();
+                    sort::sort_by_folder(&places, tree, &mut ids, up);
+                    let place = places[tree.node(ids[0]).parent as usize];
+                    all.push((if up { place } else { !place }, g, ids));
+                }
+                all.sort();
+                all.iter().flat_map(|(_, g, ids)| lines(*g, ids)).take(MOST_ROWS).collect()
+            }
+            _ => groups.iter().enumerate().flat_map(|(g, x)| lines(g, &x.ids)).take(MOST_ROWS).collect(),
+        };
         if self.tab == Tab::Dups {
             let now: HashSet<u32> = self.in_front().into_iter().collect();
             if !now.contains(&self.sel.cur) && before.contains(&self.sel.cur) {
@@ -536,13 +574,14 @@ impl View {
     fn rows_of(&self, tree: &Tree, id: u32, deep: u16) -> Vec<(u32, u16)> {
         let mut rows = Vec::new();
         let mut stack = vec![(id, deep)];
+        // they come sorted by what they take up
+        let order = self.sorted.order().filter(|&order| order != Order::default());
         while let Some((id, deep)) = stack.pop() {
             rows.push((id, deep));
             if self.open.contains(&id) {
                 let mut kids = tree.kids(id).to_vec();
-                // they come sorted by what they take up
-                if self.order != Order::default() {
-                    self.order.sort(tree, &mut kids);
+                if let Some(order) = order {
+                    order.sort(tree, &mut kids);
                 }
                 stack.extend(kids.iter().rev().map(|&k| (k, deep.saturating_add(1))));
             }
@@ -571,8 +610,8 @@ impl View {
         if self.tab != Tab::Files || self.files.rx.is_some() || !std::mem::take(&mut self.files.stale) {
             return;
         }
-        let (query, only, order) = (Query::new(&self.files.query), self.files.only, self.files.order);
-        self.files.rx = Some(background(ctx, move || search::files(&tree, &query, only, order, MOST_ROWS)));
+        let (query, only, sorted) = (Query::new(&self.files.query), self.files.only, self.files.sorted);
+        self.files.rx = Some(background(ctx, move || sort::files(&tree, &query, only, sorted)));
     }
 
     /// The picture of the tiles for so many pixels. It is made on another thread; until then the last one is shown.

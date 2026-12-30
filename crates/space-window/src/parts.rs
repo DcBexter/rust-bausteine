@@ -1,11 +1,11 @@
 //! Pieces the pages have in common: texts that are cut, bars, tabs, and the list with a head to sort by.
 
+use crate::sort::{Key, Sorted};
 use egui::{
     Align2, Color32, CornerRadius, EventFilter, FontId, Id, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind,
     TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use egui_look::{bold, icon, pal, sizes, step};
-use space::search::{By, Order};
 
 /// Width of the sign that opens a folder.
 pub const ARROW: f32 = 18.0;
@@ -145,19 +145,18 @@ pub fn item(ui: &mut Ui, on: bool, name: &str, key: &str) -> bool {
     clicked
 }
 
-/// Title, width, whether it stands at the right, what it is ordered by, and what it means where the title does not say
+/// Title, width, whether it stands at the right, what it is sorted by, and what it means where the title does not say
 /// it. The first column takes what the others leave.
-pub type Col = (&'static str, f32, bool, Option<By>, &'static str);
+pub(crate) type Col = (&'static str, f32, bool, Key, &'static str);
 
 /// A list with a head to sort by. Only the rows in sight are drawn. The list is one stop for the Tab key; which row
 /// the arrow keys are at is told to programs that read the screen aloud.
-pub struct Table<'a> {
+pub(crate) struct Table<'a> {
     pub name: &'a str,
     pub cols: &'a [Col],
     /// Kept by the caller, as the person can drag them.
     pub widths: &'a mut Vec<f32>,
-    /// `None` when the order is fixed.
-    pub order: Option<Order>,
+    pub sorted: Sorted,
     pub rows: usize,
     /// The row the keys are at.
     pub at: Option<usize>,
@@ -170,10 +169,10 @@ pub struct Table<'a> {
 }
 
 /// What `Table::show` gives back.
-pub struct Shown {
+pub(crate) struct Shown {
     pub list: Id,
     /// After a click on the head.
-    pub order: Option<Order>,
+    pub sorted: Option<Sorted>,
 }
 
 impl Table<'_> {
@@ -198,13 +197,10 @@ impl Table<'_> {
                 .collect()
         };
         let (head, _) = ui.allocate_exact_size(vec2(whole, high + 2.0), Sense::hover());
-        let mut order = None;
+        let mut sorted = None;
         for (i, c) in cells(head.y_range()).into_iter().enumerate() {
-            if head_cell(ui, id.with(("head", i)), c, &self.cols[i], self.order)
-                && let Some(by) = self.cols[i].3
-            {
-                // names from A, numbers from the largest
-                order = Some(Order { by, up: self.order.filter(|o| o.by == by).map_or(by == By::Name, |o| !o.up) });
+            if head_cell(ui, id.with(("head", i)), c, &self.cols[i], self.sorted) {
+                sorted = Some(self.sorted.clicked(self.cols[i].3));
             }
             if i > 0
                 && let Some(by) = edge(ui, id.with(("edge", i)), c)
@@ -265,30 +261,30 @@ impl Table<'_> {
             }
         });
         ui.data_mut(|d| d.insert_temp(key, seen.state.clamped_offset().y));
-        Shown { list: id, order }
+        Shown { list: id, sorted }
     }
 }
 
 /// The title of a column with the sign for the order. True when it was clicked.
-fn head_cell(ui: &Ui, id: Id, c: Rect, col: &Col, order: Option<Order>) -> bool {
+fn head_cell(ui: &Ui, id: Id, c: Rect, col: &Col, sorted: Sorted) -> bool {
     let p = pal(ui);
-    let by = col.3.filter(|_| order.is_some());
-    let r = ui.interact(c, id, if by.is_some() { Sense::click() } else { Sense::hover() });
-    if by.is_some() {
-        r.widget_info(|| WidgetInfo::labeled(Role::ColumnHeader, true, col.0));
-        if r.hovered() || r.has_focus() {
-            ui.painter().rect_filled(c, 4.0, p.hover);
-        }
+    let r = ui.interact(c, id, Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::ColumnHeader, true, col.0));
+    if r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(c, 4.0, p.hover);
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(c, 4.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
     }
     let paint = ui.painter().with_clip_rect(c);
     let (mut color, mut end) = (p.weak, step::S);
-    if let Some(o) = order.filter(|o| Some(o.by) == by) {
+    if sorted.key == col.3 {
         (color, end) = (p.text, 22.0);
-        let sign = if o.up { icon::CARET_UP } else { icon::CARET_DOWN };
+        let sign = if sorted.up { icon::CARET_UP } else { icon::CARET_DOWN };
         paint.text(c.right_center() - vec2(9.0, 0.0), Align2::CENTER_CENTER, sign, icons(8.0), p.accent);
         r.ctx.accesskit_node_builder(r.id, |node| {
             use egui::accesskit::SortDirection::{Ascending, Descending};
-            node.set_sort_direction(if o.up { Ascending } else { Descending });
+            node.set_sort_direction(if sorted.up { Ascending } else { Descending });
         });
     }
     let (at, side) = if col.2 {

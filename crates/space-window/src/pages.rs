@@ -5,6 +5,8 @@ use crate::parts::{
 };
 use crate::parts::{item, paint_row, say, short, width};
 use crate::rows::{Rows, reveal_name};
+use crate::sort::Key::{By, Folder, Share};
+use crate::sort::Sorted;
 use crate::{Do, MOST_ROWS, Tab, View, color};
 use egui::accesskit::Role;
 use egui::{
@@ -15,7 +17,7 @@ use egui_look::{bold, context_menu, icon, icon_button, menu_button, pal, sizes, 
 use space::dups::{self, Which};
 use space::map::FREE;
 use space::scan::Drive;
-use space::search::By;
+use space::search::By::{Alloc, Dirs, Files, Name, Size, Time};
 use space::text::{bytes, count, decimal, files, german, percent, t};
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, Way};
@@ -441,13 +443,13 @@ impl View {
 
     fn folder_list(&mut self, ui: &mut Ui, tree: &Arc<Tree>) {
         let cols: [Col; 7] = [
-            (t("Name", "Name"), 0.0, false, Some(By::Name), ""),
-            (t("Anteil", "Share"), 88.0, false, None, t("Anteil am Ordner darüber", "Share of the folder above")),
-            (t("Belegt", "Allocated"), 82.0, true, Some(By::Alloc), allocated()),
-            (t("Dateien", "Files"), 78.0, true, Some(By::Files), ""),
-            (t("Geändert", "Modified"), 92.0, true, Some(By::Time), ""),
-            (t("Größe", "Size"), 82.0, true, Some(By::Size), content()),
-            (t("Ordner", "Folders"), 70.0, true, Some(By::Dirs), ""),
+            (t("Name", "Name"), 0.0, false, By(Name), ""),
+            (t("Anteil", "Share"), 88.0, false, Share, t("Anteil am Ordner darüber", "Share of the folder above")),
+            (t("Belegt", "Allocated"), 82.0, true, By(Alloc), allocated()),
+            (t("Dateien", "Files"), 78.0, true, By(Files), ""),
+            (t("Geändert", "Modified"), 92.0, true, By(Time), ""),
+            (t("Größe", "Size"), 82.0, true, By(Size), content()),
+            (t("Ordner", "Folders"), 70.0, true, By(Dirs), ""),
         ];
         let scroll = std::mem::take(&mut self.scroll);
         let rows = std::mem::take(&mut self.rows);
@@ -455,7 +457,7 @@ impl View {
             name: t("Ordner", "Folders"),
             cols: &cols,
             widths: self.widths.entry("folders").or_default(),
-            order: Some(self.order),
+            sorted: self.sorted,
             rows: rows.len(),
             at: rows.iter().position(|r| r.0 == self.sel.cur),
             scroll,
@@ -470,18 +472,18 @@ impl View {
             painter.folder(ui, cells, r, id, deep, open.contains(&id));
         });
         (self.rows, self.list) = (rows, Some(shown.list));
-        if let Some(order) = shown.order {
-            (self.order, self.rows_stale) = (order, true);
+        if let Some(sorted) = shown.sorted {
+            (self.sorted, self.rows_stale) = (sorted, true);
         }
     }
 
     fn file_cols() -> [Col; 5] {
         [
-            (t("Name", "Name"), 0.0, false, Some(By::Name), ""),
-            (t("Ordner", "Folder"), 260.0, false, None, ""),
-            (t("Belegt", "Allocated"), 82.0, true, Some(By::Alloc), allocated()),
-            (t("Geändert", "Modified"), 92.0, true, Some(By::Time), ""),
-            (t("Größe", "Size"), 82.0, true, Some(By::Size), content()),
+            (t("Name", "Name"), 0.0, false, By(Name), ""),
+            (t("Ordner", "Folder"), 260.0, false, Folder, ""),
+            (t("Belegt", "Allocated"), 82.0, true, By(Alloc), allocated()),
+            (t("Geändert", "Modified"), 92.0, true, By(Time), ""),
+            (t("Größe", "Size"), 82.0, true, By(Size), content()),
         ]
     }
 
@@ -511,7 +513,7 @@ impl View {
             name: t("Dateien", "Files"),
             cols: &Self::file_cols(),
             widths: self.widths.entry("files").or_default(),
-            order: Some(self.files.order),
+            sorted: self.files.sorted,
             rows: hits.ids.len(),
             at: hits.ids.iter().position(|&i| i == self.sel.cur),
             scroll,
@@ -522,8 +524,8 @@ impl View {
             Rows { session: &self.session, tree, sel: &self.sel, colors: &self.colors, todo: &mut self.todo };
         let shown = table.show(ui, |ui, i, cells, r| painter.file(ui, cells, r, hits.ids[i]));
         (self.files.hits, self.list) = (hits, Some(shown.list));
-        if let Some(order) = shown.order {
-            (self.files.order, self.files.stale) = (order, true);
+        if let Some(sorted) = shown.sorted {
+            (self.files.sorted, self.files.stale) = (sorted, true);
         }
     }
 
@@ -625,11 +627,12 @@ impl View {
         }
         let (scroll, lines) = (std::mem::take(&mut self.scroll), &self.lines);
         let cols = Self::file_cols();
+        let by_folder = self.lines_by_folder.map(|up| Sorted { key: Folder, up });
         let table = Table {
             name: t("Duplikate", "Duplicates"),
             cols: &cols,
             widths: self.widths.entry("files").or_default(),
-            order: Some(self.session.dup_order()),
+            sorted: by_folder.unwrap_or_else(|| self.session.dup_order().into()),
             rows: lines.len(),
             at: lines.iter().position(|&l| l == Ok(self.sel.cur)),
             scroll,
@@ -651,8 +654,12 @@ impl View {
             }
         });
         self.list = Some(shown.list);
-        if let Some(order) = shown.order {
-            self.session.sort_dups(order);
+        if let Some(sorted) = shown.sorted {
+            self.lines_by_folder = (sorted.key == Folder).then_some(sorted.up);
+            match sorted.order() {
+                Some(order) => self.session.sort_dups(order),
+                None => self.make_lines(),
+            }
             self.scroll = true;
         }
     }
@@ -666,10 +673,10 @@ impl View {
             }
         });
         let cols: [Col; 4] = [
-            (t("Typ", "Type"), 0.0, false, None, ""),
-            (t("Anteil", "Share"), 72.0, false, None, t("Anteil an allem", "Share of everything")),
-            (t("Belegt", "Allocated"), 76.0, true, None, allocated()),
-            (t("Dateien", "Files"), 72.0, true, None, ""),
+            (t("Typ", "Type"), 0.0, false, By(Name), ""),
+            (t("Anteil", "Share"), 72.0, false, Share, t("Anteil an allem", "Share of everything")),
+            (t("Belegt", "Allocated"), 76.0, true, By(Alloc), allocated()),
+            (t("Dateien", "Files"), 72.0, true, By(Files), ""),
         ];
         let (scroll, menu) = std::mem::take(&mut self.type_moved);
         let mut clicked = None;
@@ -679,7 +686,7 @@ impl View {
             name: t("Dateitypen", "File types"),
             cols: &cols,
             widths: self.widths.entry("types").or_default(),
-            order: None,
+            sorted: self.types_sorted,
             rows: types.len(),
             at: Some(types.iter().position(|&e| e == self.type_cur).unwrap_or(0)),
             scroll,
@@ -723,6 +730,10 @@ impl View {
         });
         self.type_list = Some(shown.list);
         self.type_cur = clicked.unwrap_or(self.type_cur);
+        if let Some(sorted) = shown.sorted {
+            (self.types_sorted, self.type_moved.0) = (sorted, true);
+            self.sort_types();
+        }
     }
 
     // ---- map

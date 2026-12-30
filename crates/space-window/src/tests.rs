@@ -300,6 +300,146 @@ fn duplicates_are_sorted_by_column() {
     assert_eq!(order(&rig), [4, 5, 1, 2, 3]);
 }
 
+/// Clicks on the head of a column and says which way it is sorted then.
+fn sort_by(rig: &mut Rig, col: &str) -> egui::accesskit::SortDirection {
+    rig.get_by_role_and_label(Role::ColumnHeader, col).click();
+    rig.run_steps(3);
+    until(rig, |v| v.tab != Tab::Files || v.files.rx.is_none() && !v.files.stale);
+    let sorted: Vec<_> = rig
+        .get_all_by_role(Role::ColumnHeader)
+        .filter_map(|n| Some((n.accesskit_node().label()?, n.accesskit_node().data().sort_direction()?)))
+        .collect();
+    // the types beside the list have a head of their own
+    sorted.into_iter().find(|s| s.0 == col).unwrap_or_else(|| panic!("no arrow at {col}")).1
+}
+
+/// `X:` ─ Beta ─ c.txt 25; alpha ─ (tief ─ a.bin 10), b.txt 20; d.log 5
+fn folders() -> Tree {
+    let mut b = Builder::new("X:");
+    let beta = b.add(0, "Beta", Kind::Folder, 0);
+    let alpha = b.add(0, "alpha", Kind::Folder, 0);
+    let deep = b.add(alpha, "tief", Kind::Folder, 0);
+    for (dir, name, size) in [(beta, "c.txt", 25), (alpha, "b.txt", 20), (deep, "a.bin", 10), (0, "d.log", 5)] {
+        b.add(dir, name, Kind::File(size), 0);
+    }
+    b.build()
+}
+
+#[test]
+fn every_column_can_be_sorted_by() {
+    use egui::accesskit::SortDirection::{Ascending, Descending};
+    let mut rig = shown(folders(), vec2(1280.0, 800.0));
+    rig.state_mut().view.settings.types = false;
+    rig.run_steps(2);
+    let names = |rig: &Rig, ids: Vec<u32>| {
+        let tree = rig.state().view.session.tree().unwrap().clone();
+        ids.into_iter().map(|i| tree.name(i).into_owned()).collect::<Vec<_>>().join(" ")
+    };
+    let front = |rig: &Rig| names(rig, rig.state().view.in_front());
+    // all there are have a name, a role and an answer to a click
+    for (tab, cols) in [
+        (Tab::Folders, &["Name", "Anteil", "Belegt", "Dateien", "Geändert", "Größe", "Ordner"][..]),
+        (Tab::Files, &["Name", "Ordner", "Belegt", "Geändert", "Größe"]),
+    ] {
+        rig.state_mut().view.tab = tab;
+        rig.run_steps(3);
+        assert_eq!(rig.get_all_by_role(Role::ColumnHeader).count(), cols.len());
+        for col in cols {
+            let first = sort_by(&mut rig, col);
+            assert_ne!(sort_by(&mut rig, col), first, "{tab:?}, {col}");
+        }
+    }
+    // folders as in a path, not by the folder at its end; what was chosen stays so
+    let file = rig.state().view.files.hits.ids[1];
+    rig.state_mut().view.pick(file, Modifiers::NONE);
+    for (direction, wanted) in [(Ascending, "d.log b.txt a.bin c.txt"), (Descending, "c.txt a.bin b.txt d.log")] {
+        assert_eq!((sort_by(&mut rig, "Ordner"), front(&rig)), (direction, wanted.into()));
+        assert_eq!(chosen(&rig), [file]);
+    }
+    let ids = rig.state().view.files.hits.ids.clone();
+    let [c, a, b, d] = ids[..] else { panic!() };
+    rig.state_mut().view.session.invent_dups(alike(9, &[&[b, c], &[a, d]]));
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.run_steps(3);
+    for (direction, wanted) in [(Ascending, "d.log a.bin b.txt c.txt"), (Descending, "c.txt b.txt a.bin d.log")] {
+        assert_eq!((sort_by(&mut rig, "Ordner"), front(&rig)), (direction, wanted.into()));
+    }
+    // what a new search finds as well, until another column is clicked
+    rig.state_mut().view.session.invent_dups(alike(9, &[&[a, b], &[c, d]]));
+    rig.run_steps(3);
+    assert_eq!(front(&rig), "c.txt d.log a.bin b.txt");
+    assert_eq!((sort_by(&mut rig, "Name"), front(&rig)), (Ascending, "a.bin b.txt c.txt d.log".into()));
+
+    rig.state_mut().view.tab = Tab::Folders;
+    rig.state_mut().view.open.extend(0..4);
+    rig.state_mut().view.rows_stale = true;
+    rig.run_steps(3);
+    // the largest share of each folder, whatever takes up more elsewhere
+    assert_eq!(
+        (sort_by(&mut rig, "Anteil"), front(&rig)),
+        (Descending, "X: alpha b.txt tief a.bin Beta c.txt d.log".into())
+    );
+}
+
+#[test]
+fn types_can_be_sorted() {
+    let mut rig = shown(folders(), vec2(1600.0, 800.0));
+    rig.state_mut().view.tab = Tab::Files;
+    rig.run_steps(2);
+    // room for the last column as well
+    rig.state_mut().view.widths.insert("types", vec![0.0, 50.0, 60.0, 50.0]);
+    rig.run_steps(2);
+    let colors = rig.state().view.colors.clone();
+    let types = |rig: &Rig| {
+        let view = &rig.state().view;
+        let tree = view.session.tree().unwrap();
+        view.types.iter().map(|&e| &*tree.exts[e as usize].name).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(types(&rig), ".txt .bin .log");
+    // "Typ" is only there, the others come first in the list on the left
+    let head = |rig: &Rig, col: &str| {
+        let mut all = rig.get_all_by_role_and_label(Role::ColumnHeader, col).map(|n| n.rect().center());
+        let first = all.next().unwrap();
+        all.fold(first, |a, b| if b.x > a.x { b } else { a })
+    };
+    for (col, wanted) in [
+        ("Typ", ".bin .log .txt"),
+        ("Typ", ".txt .log .bin"),
+        ("Belegt", ".txt .bin .log"),
+        ("Belegt", ".log .bin .txt"),
+        ("Dateien", ".txt .bin .log"),
+        ("Anteil", ".txt .bin .log"),
+        ("Anteil", ".log .bin .txt"),
+    ] {
+        let at = head(&rig, col);
+        click(&mut rig, at, egui::PointerButton::Primary);
+        assert_eq!(types(&rig), wanted, "{col}");
+    }
+    assert_eq!(rig.state().view.colors, colors);
+}
+
+/// WCAG 2.4.7 and 1.4.11.
+#[test]
+fn the_head_shows_where_the_keyboard_is() {
+    let mut rig = shown(folders(), vec2(1000.0, 700.0));
+    let accent = egui_look::pal_of(rig.ctx.theme()).accent;
+    let head = rig.get_by_role_and_label(Role::ColumnHeader, "Geändert").rect();
+    let ring = |rig: &Rig| {
+        rig.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                r.rect.contains_rect(head.shrink(1.0)) && r.stroke == egui::Stroke::new(2.0, accent)
+            }
+            _ => false,
+        })
+    };
+    assert!(!ring(&rig));
+    rig.get_by_role_and_label(Role::ColumnHeader, "Geändert").focus();
+    rig.run_steps(2);
+    assert!(ring(&rig));
+    key(&mut rig, Modifiers::NONE, Key::Enter);
+    assert_eq!(rig.state().view.sorted.key, Column::By(By::Time));
+}
+
 /// The rows may be others then. What is no longer in the list is not chosen any more, and the keys go on from there.
 #[test]
 fn the_keys_stay_in_the_list_when_a_search_ends() {
@@ -786,7 +926,7 @@ fn rows_after_opening_and_closing() {
     let [file, big, deep, top] = ids.into_iter().flatten().collect::<Vec<_>>()[..] else { panic!() };
     let mut counts = Vec::new();
     for order in [Order::default(), Order { by: space::search::By::Name, up: true }] {
-        (view.order, view.rows_stale) = (order, true);
+        (view.sorted, view.rows_stale) = (order.into(), true);
         view.make_rows();
         for act in
             [Do::Show(file), Do::Toggle(big), Do::Toggle(deep), Do::Toggle(big), Do::Toggle(top), Do::Toggle(top)]
