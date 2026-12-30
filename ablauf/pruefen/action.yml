@@ -50,7 +50,8 @@ runs:
       shell: bash
       env:
         APT: ${{ inputs.apt }}
-      run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends $APT
+        ORDNER: ${{ github.action_path }}
+      run: sh "$ORDNER/../apt.sh" $APT
     - shell: bash
       run: |
         # TEMP ist unter Windows sonst ein Kurzpfad (RUNNER~1), den Vergleiche von Pfaden nicht wiederfinden
