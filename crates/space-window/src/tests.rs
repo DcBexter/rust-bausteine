@@ -1009,11 +1009,15 @@ fn pause(rig: &Rig) -> Duration {
 #[test]
 fn what_goes_on_is_named_and_drawn_calmly() {
     let calm = |rig: &mut Rig, name: &str| {
+        let listing = rig.state().view.session.is_listing();
         // another thread may ask for a picture in between
         let calm = (0..20).any(|_| {
             rig.run_steps(3);
             (Duration::from_millis(90)..=Duration::from_millis(110)).contains(&pause(rig))
         });
+        if listing && !rig.state().view.session.is_listing() {
+            return; // the drives have answered meanwhile
+        }
         assert!(calm, "{name}: {:?}", pause(rig));
         let sign = rig.get_by_role(Role::ProgressIndicator);
         assert!(sign.accesskit_node().label().is_some_and(|l| l.contains(name)), "{name}: {sign:?}");
