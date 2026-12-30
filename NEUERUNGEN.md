@@ -1,3 +1,15 @@
+## Neu in 0.4.19
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.4.19
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Release: Die gesammelten Neuerungen mergt jetzt `neuerungen.yml` hier für alle Repos. Programme brauchen das Secret `ABLAUF_APP_KEY` nicht mehr, die GitHub-App muss nur im Repo installiert sein.
+
 ## Neu in 0.4.18
 
 - Kleine Verbesserungen im Hintergrund
