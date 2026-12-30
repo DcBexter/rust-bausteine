@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 /// The program looks by itself every six hours at most.
 const CHECK_INTERVAL: i64 = 6 * 60 * 60;
 
-/// So long GitHub may be silent. Without it a lost connection holds an installation for half an hour, and [`Progress::stop`]
-/// only counts between two reads.
+/// So long GitHub may be silent. Without it a lost connection holds an installation for half an hour, and one that was
+/// cancelled only ends between two reads.
 const SILENCE: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(15) };
 
 /// A version that can be installed on this system.
@@ -32,13 +32,23 @@ pub type Found = Option<(String, String)>;
 pub struct Progress {
     pub loaded: AtomicU64,
     pub size: AtomicU64,
-    pub stop: AtomicBool,
+    decided: AtomicBool,
 }
 
 impl Progress {
-    pub fn is_loaded(&self) -> bool {
-        let size = self.size.load(Relaxed);
-        size > 0 && self.loaded.load(Relaxed) >= size
+    /// True for whoever comes first: the person who cancels, or the work that begins to replace the program. The other
+    /// one is too late.
+    pub fn decide(&self) -> bool {
+        !self.decided.swap(true, Relaxed)
+    }
+
+    pub fn is_decided(&self) -> bool {
+        self.decided.load(Relaxed)
+    }
+
+    /// Before the first step that changes something. Cancelled has no text, see [`crate::window`].
+    fn no_way_back(&self) -> Result<(), String> {
+        if self.decide() { Ok(()) } else { Err(String::new()) }
     }
 }
 
@@ -158,7 +168,7 @@ fn download_with(program: &Program, url: &str, minutes: u64, progress: &Progress
     let mut answer = agent.get(url).call().map_err(|error| no_answer(program, &error))?;
     let mut body = answer.body_mut().with_config().limit(500 << 20).reader();
     let mut data = Vec::new();
-    while !progress.stop.load(Relaxed) {
+    while !progress.is_decided() {
         let read = body.by_ref().take(8 << 10).read_to_end(&mut data);
         if read.map_err(|error| format!("{} {error}", program.text("The download broke off:", &[])))? == 0 {
             return Ok(data);
@@ -311,7 +321,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         let data = load(program, setup, progress)?;
         // an earlier version to go back to can have one that asks everything again
         if can_update(&data) {
-            install_by_setup(program, &exe, for_all, &data)?;
+            install_by_setup(program, &exe, for_all, &data, progress)?;
             if program.terminal {
                 clean_up_beside(program, &exe);
             }
@@ -326,7 +336,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let main = main.ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
     let data = load(program, main, progress)?;
     if let Some(Special { install, .. }) = special {
-        return install(data);
+        return install_specially(install, data, progress);
     }
     let (mut swapped, mut _alone) = (Vec::new(), None);
     if kind == Kind::Own {
@@ -334,16 +344,30 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         _alone = Some(alone(&exe).map_err(|error| not_replaced(program, &exe, &error))?);
         bring_companions_back(program, &exe)?;
         let files = new_files(program, &exe, version, &release, &data, progress)?;
-        replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
+        replace_all(program, &exe, &files, progress)?;
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
-        install_package(program, kind, &data).map_err(|error| not_replaced(program, &exe, &error))?;
+        install_package(program, &exe, kind, &data, progress)?;
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
     if program.terminal {
         clean_up_beside(program, &exe);
     }
     Ok(())
+}
+
+fn install_specially(
+    install: fn(Vec<u8>) -> Result<(), String>,
+    data: Vec<u8>,
+    progress: &Progress,
+) -> Result<(), String> {
+    progress.no_way_back()?;
+    install(data)
+}
+
+/// The same for a package. Without the password nothing has happened, and whoever gave none knows why.
+fn no_package(program: &Program, exe: &Path, error: &io::Error) -> String {
+    if error.kind() == NO_PASSWORD { String::new() } else { not_replaced(program, exe, error) }
 }
 
 fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
@@ -450,7 +474,14 @@ fn installed_folders(root: windows_sys::Win32::System::Registry::HKEY) -> Vec<St
 
 /// Lets the setup install the version and starts it. The setup asks nothing it has asked before, see `/UPDATE=1` in
 /// `installer/basis.iss`. Meanwhile this program goes on as "….alt".
-fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -> Result<(), String> {
+fn install_by_setup(
+    program: &Program,
+    exe: &Path,
+    for_all: bool,
+    data: &[u8],
+    progress: &Progress,
+) -> Result<(), String> {
+    progress.no_way_back()?;
     let folder = exe.parent().unwrap_or(exe);
     let failed = |error: io::Error| not_replaced(program, exe, &error);
     // where all share the program, only the setup may write; it is never there twice
@@ -461,15 +492,11 @@ fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -
         return Err(failed(IN_THE_WAY.into()));
     }
     let own = tempfile::tempdir().map_err(failed)?;
-    let setup = own.path().join("Setup.exe");
-    std::fs::write(&setup, data).map_err(failed)?;
-    let mut code = None;
     let args = setup_args(for_all, program.terminal && std::env::var_os("SSH_CONNECTION").is_some());
-    again(|| {
-        code = Command::new(&setup).args(&args).status()?.code();
-        Ok(())
-    })
-    .map_err(failed)?;
+    let code = run_setup(&own.path().join("Setup.exe"), data, &args).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => program.text("The file loaded is damaged. Nothing was changed.", &[]),
+        _ => failed(error),
+    })?;
     let moved = moved_aside(folder);
     if code != Some(0) {
         // the setup does this itself, unless something has ended it
@@ -487,6 +514,91 @@ fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -
     }
     // where all share the program, this one may not bring anything back
     start_or_restore(program, exe, if for_all { &[] } else { &moved }, 15, Duration::from_secs(1))
+}
+
+/// Writes the setup, runs it and tells how it ended. Until then it stays the file that was checked.
+fn run_setup(setup: &Path, data: &[u8], args: &[&str]) -> io::Result<Option<i32>> {
+    std::fs::write(setup, data)?;
+    let held = hold(setup, data)?;
+    let setup = real_path(&held, setup)?;
+    let mut code = None;
+    again(|| {
+        code = Command::new(&setup).args(args).status()?.code();
+        Ok(())
+    })?;
+    Ok(code)
+}
+
+/// While the file is open like this, everyone can read and start it, but nobody can change, rename or delete it, nor
+/// move its folder. An error if something else is in it.
+fn hold(file: &Path, content: &[u8]) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        options.share_mode(SHARE_READ);
+    }
+    let mut held = None;
+    // a virus scanner that may still delete it has to let go first
+    again(|| {
+        held = Some(options.open(file)?);
+        Ok(())
+    })?;
+    let mut found = Vec::with_capacity(content.len());
+    let mut held = held.expect("opened above");
+    held.read_to_end(&mut found)?;
+    if found == content { Ok(held) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the setup was changed")) }
+}
+
+/// Where an open file is, without links on the way: its folders stay in place while it is open, a link does not. Some
+/// drives in memory have no such name; there it is the path it was opened by.
+#[cfg(windows)]
+fn real_path(file: &std::fs::File, opened: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+    // the longest path there is
+    let mut path = vec![0u16; 1 << 15];
+    // SAFETY: the handle is open as long as `file`, the buffer has the length given
+    let length = unsafe {
+        let flags = FILE_NAME_OPENED | VOLUME_NAME_DOS;
+        GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, flags)
+    };
+    match path.get(..length as usize) {
+        None | Some([]) => without_prefix(opened),
+        Some(path) => without_prefix(std::ffi::OsString::from_wide(path).as_ref()),
+    }
+}
+
+#[cfg(unix)]
+fn real_path(_: &std::fs::File, opened: &Path) -> io::Result<PathBuf> {
+    Ok(opened.into())
+}
+
+/// `\\?\C:\…` as `C:\…`, which every program understands. An error if that is another path or none: too long, or with
+/// something in it that Windows leaves out or reads differently without the prefix, such as a dot at the end of a folder.
+/// Keeping the prefix would not help, as a program sees its own path without it.
+#[cfg(windows)]
+fn without_prefix(path: &Path) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    const LONGEST: usize = 259;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    };
+    let mut plain = match prefix.kind() {
+        Prefix::Disk(_) | Prefix::UNC(..) => prefix.as_os_str().to_owned(),
+        Prefix::VerbatimDisk(drive) => format!("{}:", drive as char).into(),
+        Prefix::VerbatimUNC(server, share) => [r"\\".as_ref(), server, r"\".as_ref(), share].into_iter().collect(),
+        _ => return Err(io::ErrorKind::InvalidFilename.into()),
+    };
+    plain.push(path.components().skip(1).collect::<PathBuf>());
+    // compared as text, as two paths are also equal where only a dot or a slash differs
+    if plain.encode_wide().count() > LONGEST || std::path::absolute(&plain)?.as_os_str() != plain {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    }
+    Ok(plain.into())
 }
 
 fn setup_args(for_all: bool, unseen: bool) -> Vec<&'static str> {
@@ -571,7 +683,12 @@ fn bring_companions_back(program: &Program, exe: &Path) -> Result<(), String> {
 }
 
 /// A package belongs to the system: its package manager installs it once the person gave the password.
-fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()> {
+fn install_package(program: &Program, exe: &Path, kind: Kind, data: &[u8], progress: &Progress) -> Result<(), String> {
+    progress.no_way_back()?;
+    run_package_manager(program, kind, data).map_err(|error| no_package(program, exe, &error))
+}
+
+fn run_package_manager(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()> {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join(kind.file_name(program));
     std::fs::write(&file, data)?;
@@ -590,12 +707,21 @@ fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()>
     if program.terminal {
         command_line.stdin(Stdio::inherit()).stdout(Stdio::inherit());
     }
-    let out = command_line.output()?;
-    if out.status.success() {
-        return Ok(());
+    package_installed(&command_line.output()?, command[0])
+}
+
+/// The person has closed the question for the password.
+const NO_PASSWORD: io::ErrorKind = io::ErrorKind::Interrupted;
+
+fn package_installed(out: &std::process::Output, command: &str) -> io::Result<()> {
+    const DISMISSED: i32 = 126;
+    match out.status.code() {
+        Some(0) => return Ok(()),
+        Some(DISMISSED) => return Err(NO_PASSWORD.into()),
+        _ => (),
     }
     let text = String::from_utf8_lossy(&out.stderr);
-    Err(io::Error::other(text.trim().lines().last().unwrap_or(command[0]).to_string()))
+    Err(io::Error::other(text.trim().lines().last().unwrap_or(command).to_string()))
 }
 
 #[cfg(unix)]
@@ -691,8 +817,13 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn replace_all(program: &Program, exe: &Path, files: &[(PathBuf, Vec<u8>)], progress: &Progress) -> Result<(), String> {
+    progress.no_way_back()?;
+    all_or_none(files).map_err(|error| not_replaced(program, exe, &error))
+}
+
 /// Either all files are new afterwards or none is.
-fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
+fn all_or_none(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
     for (index, (path, data)) in files.iter().enumerate() {
         replace(path, data).inspect_err(|_| {
             for (done, _) in &files[..index] {
@@ -875,9 +1006,18 @@ mod tests {
 
         /// Others may read the file, but not rename or delete it.
         pub fn hold(file: &Path, pauses: u32) {
-            use std::os::windows::fs::OpenOptionsExt;
             const SHARE_READ: u32 = 1;
-            let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file).unwrap();
+            hold_with(SHARE_READ, file, pauses);
+        }
+
+        /// Others may not even read it.
+        pub fn hold_alone(file: &Path, pauses: u32) {
+            hold_with(0, file, pauses);
+        }
+
+        fn hold_with(share: u32, file: &Path, pauses: u32) {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap();
             HELD.with_borrow_mut(|held| held.push((pauses, file)));
         }
 
@@ -1063,6 +1203,118 @@ mod tests {
         );
     }
 
+    /// The setup here is the command line of Windows, which tries to move itself away.
+    #[cfg(windows)]
+    #[test]
+    fn the_setup_that_runs_is_the_one_that_was_checked() {
+        let folder = tempfile::tempdir().unwrap();
+        let (setup, other) = (folder.path().join("Setup.exe"), folder.path().join("other.exe"));
+        let cmd = std::fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        let own = setup.to_string_lossy();
+        assert_eq!(run_setup(&setup, &cmd, &["/c", "exit", "7"]).unwrap(), Some(7));
+        assert_eq!(run_setup(&setup, &cmd, &["/c", "move", "/y", &own, &other.to_string_lossy()]).unwrap(), Some(1));
+        assert!(setup.exists() && !other.exists());
+        // nothing holds it afterwards, or the folder could not go
+        std::fs::remove_file(&setup).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_stays_what_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        let (setup, other) = (own.join("Setup.exe"), folder.path().join("other"));
+        std::fs::write(&setup, NEW).unwrap();
+        std::fs::write(&other, "other").unwrap();
+        // while the scanner has it, it is waited for
+        scanner::hold_alone(&setup, 0);
+        let held = hold(&setup, NEW).unwrap();
+        assert!(scanner::holds_nothing());
+        assert!(std::fs::write(&setup, "other").is_err() && std::fs::remove_file(&setup).is_err());
+        assert!(std::fs::rename(&other, &setup).is_err() && std::fs::rename(&own, folder.path().join("away")).is_err());
+        assert_eq!(std::fs::read(&setup).unwrap(), NEW);
+        drop(held);
+        // changed before it was held
+        std::fs::write(&setup, "other").unwrap();
+        assert_eq!(hold(&setup, NEW).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// The setup starts itself again by its path, so that one must not lead over a link.
+    #[cfg(windows)]
+    #[test]
+    fn the_setup_starts_from_its_real_folder() {
+        let folder = tempfile::tempdir().unwrap();
+        let (real, link) = (folder.path().join("real"), folder.path().join("link"));
+        std::fs::create_dir_all(real.join("own")).unwrap();
+        let junction = Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &real]).output().unwrap();
+        assert!(junction.status.success());
+        let cmd = std::fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        // the command line it was started with
+        let told = folder.path().join("told.txt");
+        let args = ["/c", "echo", "%cmdcmdline%", ">", &told.to_string_lossy()];
+        run_setup(&link.join("own").join("Setup.exe"), &cmd, &args).unwrap();
+        let told = std::fs::read_to_string(told).unwrap().to_lowercase();
+        assert!(
+            told.contains(r"\real\own\setup.exe") && !told.contains(r"\link\") && !told.contains(r"\\?\"),
+            "{told}"
+        );
+    }
+
+    /// Without the prefix Windows leaves out the dot, and with it the setup sees its own path without the dot.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_no_program_can_name_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let cmd = std::fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        let deep = "0123456789abcdefghi\\".repeat(14);
+        for name in ["x.", deep.trim_end_matches('\\')] {
+            let raw = |name: &str| PathBuf::from(format!(r"\\?\{}\{name}\own", folder.path().display()));
+            let (own, beside) = (raw(name), raw(name.trim_end_matches('.')));
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::create_dir_all(&beside).unwrap();
+            std::fs::write(beside.join("Setup.exe"), &cmd).unwrap();
+            let started = run_setup(&own.join("Setup.exe"), &cmd, &["/c", "exit", "7"]);
+            assert_eq!(started.unwrap_err().kind(), io::ErrorKind::InvalidFilename, "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_as_every_program_knows_it() {
+        for (path, want) in [
+            (r"\\?\C:\Temp\Größe 1.2\Setup.exe", r"C:\Temp\Größe 1.2\Setup.exe"),
+            (r"\\?\C:\Users\LONGNA~1\.tmp\Setup.exe", r"C:\Users\LONGNA~1\.tmp\Setup.exe"),
+            (r"\\?\UNC\server\share\a\Setup.exe", r"\\server\share\a\Setup.exe"),
+            (r"\\server\share\a\Setup.exe", r"\\server\share\a\Setup.exe"),
+            (r"C:\Setup.exe", r"C:\Setup.exe"),
+        ] {
+            assert_eq!(without_prefix(path.as_ref()).unwrap().as_os_str(), want);
+        }
+        // 259 characters are the most
+        let long = |last: usize| format!(r"\\?\C:\{}{}", r"folder\".repeat(35), "a".repeat(last));
+        assert_eq!(without_prefix(long(11).as_ref()).unwrap().as_os_str().len(), 259);
+        for path in [
+            &long(12),
+            r"\\?\C:\Temp\x.\Setup.exe",
+            r"\\?\UNC\server\share\x.\Setup.exe",
+            r"\\?\C:\Temp\Setup.exe.",
+            r"\\?\C:\Temp\Setup.exe ",
+            r"\\?\C:\Temp\..\Setup.exe",
+            r"\\?\C:\Temp\.\Setup.exe",
+            r"\\?\C:\Temp\a/Setup.exe",
+            r"\\?\C:\NUL",
+            r"\\?\Volume{1}\Setup.exe",
+            r"Temp\Setup.exe",
+        ] {
+            assert_eq!(
+                without_prefix(path.as_ref()).map_err(|error| error.kind()),
+                Err(io::ErrorKind::InvalidFilename),
+                "{path}"
+            );
+        }
+    }
+
     /// `ablauf/test_setup.ps1` builds the setup, installs the version before and says what it expects.
     #[cfg(windows)]
     #[test]
@@ -1074,7 +1326,7 @@ mod tests {
         let for_all = var("SETUP_FOR_ALL") == "1";
         assert_eq!(installed(&exe), Some(for_all));
         assert!(can_update(&data));
-        let result = install_by_setup(&PROGRAM, &exe, for_all, &data);
+        let result = install_by_setup(&PROGRAM, &exe, for_all, &data, &Progress::default());
         assert_eq!(result.is_ok(), var("SETUP_WORKS") == "1", "{result:?}");
     }
 
@@ -1094,6 +1346,47 @@ mod tests {
         let error = download(&PROGRAM, &url, 1).unwrap_err();
         assert!(error.starts_with("Keine Verbindung zu GitHub."), "{error}");
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn either_cancelled_or_replaced() {
+        let progress = Progress::default();
+        assert!(progress.no_way_back().is_ok() && progress.is_decided() && !progress.decide());
+        let progress = Progress::default();
+        assert!(progress.decide());
+        assert_eq!(progress.no_way_back(), Err(String::new()));
+    }
+
+    /// Every way to install asks once more, right before it changes something.
+    #[test]
+    fn what_was_cancelled_changes_nothing() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        // still there if the setup was never asked to begin
+        let old = with_ending(&exe, ".alt");
+        std::fs::write(&old, "older").unwrap();
+        let count = |_| {
+            CALLS.fetch_add(1, Relaxed);
+            Ok(())
+        };
+        let cancelled = || {
+            let progress = Progress::default();
+            assert!(progress.decide());
+            progress
+        };
+        let nothing = Err(String::new());
+        assert_eq!(install_by_setup(&PROGRAM, &exe, false, NEW, &cancelled()), nothing);
+        assert_eq!(replace_all(&PROGRAM, &exe, &[(exe.clone(), NEW.to_vec())], &cancelled()), nothing);
+        assert_eq!(install_package(&PROGRAM, &exe, Kind::Deb { small: false }, NEW, &cancelled()), nothing);
+        assert_eq!(install_specially(count, NEW.to_vec(), &cancelled()), nothing);
+        assert_eq!((std::fs::read(&exe).unwrap(), std::fs::read(&old).unwrap()), (b"old".to_vec(), b"older".to_vec()));
+        assert_eq!(CALLS.load(Relaxed), 0);
+        // and what was not goes on
+        assert_eq!(replace_all(&PROGRAM, &exe, &[(exe.clone(), NEW.to_vec())], &Progress::default()), Ok(()));
+        assert_eq!(install_specially(count, NEW.to_vec(), &Progress::default()), Ok(()));
+        assert_eq!((std::fs::read(&exe).unwrap(), CALLS.load(Relaxed)), (NEW.to_vec(), 1));
     }
 
     #[test]
@@ -1267,7 +1560,7 @@ mod tests {
             beside.chain([exe.clone()]).map(|path| (path, NEW.to_vec())).collect::<Vec<_>>()
         };
         scanner::SWAP.set(Some([20, u32::MAX]));
-        let error = replace_all(&files()).unwrap_err();
+        let error = all_or_none(&files()).unwrap_err();
         assert!(exe.exists() && !other.exists());
         for text in [not_replaced(&PROGRAM, &exe, &error), bring_companions_back(&PROGRAM, &exe).unwrap_err()] {
             assert!(text.contains("Bitte das Programm neu herunterladen."), "{text}");
@@ -1279,7 +1572,7 @@ mod tests {
         // also when the version chosen has no such file
         bring_companions_back(&PROGRAM, &exe).unwrap();
         assert_eq!(std::fs::read(&other).unwrap(), b"old");
-        replace_all(&files()).unwrap();
+        all_or_none(&files()).unwrap();
         assert_eq!([&exe, &other].map(|path| std::fs::read(path).unwrap()), [NEW, NEW]);
         clean_up();
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
@@ -1331,7 +1624,7 @@ mod tests {
         let now = || [&exe, &other].map(|path| std::fs::read(path).unwrap());
         assert_eq!(companions_beside(&PROGRAM, &exe)[0].0, other);
         let both = [(other.clone(), NEW.to_vec()), (exe.clone(), NEW.to_vec())];
-        replace_all(&both).unwrap();
+        all_or_none(&both).unwrap();
         assert_eq!(now(), [NEW, NEW]);
         // the new one is no program: both are the old ones again
         let paths = both.map(|file| file.0);
@@ -1340,7 +1633,7 @@ mod tests {
         assert_eq!(now(), [b"old", b"old"]);
         // the second one cannot be replaced
         let gone = folder.path().join("gone/my-tool");
-        assert!(replace_all(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
+        assert!(all_or_none(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
         assert_eq!(now(), [b"old", b"old"]);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     }
@@ -1393,6 +1686,20 @@ mod tests {
         }
         if cfg!(windows) {
             assert_eq!(program_in(NEW, "bin/my-tool").unwrap(), NEW);
+        }
+    }
+
+    /// `pkexec` ends with 126 when the person closes the question for the password, and with 127 when it was wrong.
+    #[cfg(unix)]
+    #[test]
+    fn who_gives_no_password_has_cancelled() {
+        let end = |command: &str| Command::new("sh").args(["-c", command]).output().unwrap();
+        assert!(package_installed(&end("exit 0"), "apt-get").is_ok());
+        let dismissed = package_installed(&end("echo Request dismissed >&2; exit 126"), "apt-get").unwrap_err();
+        assert_eq!(no_package(&PROGRAM, Path::new("/usr/bin/my-tool"), &dismissed), "");
+        for (code, text) in [(127, "Not authorized"), (100, "E: broken")] {
+            let error = package_installed(&end(&format!("echo '{text}' >&2; exit {code}")), "apt-get").unwrap_err();
+            assert!(no_package(&PROGRAM, Path::new("/usr/bin/my-tool"), &error).contains(text), "{code}");
         }
     }
 

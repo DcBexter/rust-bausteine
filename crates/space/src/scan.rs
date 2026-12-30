@@ -1,15 +1,14 @@
 //! Reads a drive or folder. Folder by folder (`walk`), only whole NTFS drives with NVMe or a moving head come from their
 //! file table (`mft`), and that only when the program has administrator rights already. It never asks for them.
 
-use crate::sys;
 #[cfg(target_os = "linux")]
 pub use crate::sys::{Mount, mounts};
 pub use crate::sys::{is_admin, is_drive, long_path, plain, space, tidy};
 use crate::tree::Tree;
+use crate::{background, sys};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -74,41 +73,60 @@ pub struct Job {
     pub path: PathBuf,
     pub p: Arc<Progress>,
     pub since: Instant,
+    /// Closed without an answer when reading broke off.
     pub rx: mpsc::Receiver<Read>,
+    /// It failed because there is nothing at `path` any more.
+    pub(crate) missing: Arc<AtomicBool>,
+}
+
+/// What `begin` reads.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum What {
+    /// A folder of a tree that is there already. The folders are always enough for it, and it keeps its path.
+    Again,
+    /// As a person names it: the file table may be used, and links on the way are followed first.
+    Whole,
+    /// The same, and when it is a file, the folder it is in.
+    Around,
 }
 
 /// `whole`: the file table may be used, and links on the way to `path` are followed first. For a folder of a tree that is read
 /// again the folders are always enough, and it keeps its path.
 /// `wake` is called when it is over.
 pub fn start(path: PathBuf, whole: bool, wake: impl Fn() + Send + 'static) -> Job {
-    let (p, since) = (Arc::new(Progress::default()), Instant::now());
-    let (tx, rx) = mpsc::channel();
-    let job = Job { path: path.clone(), p: p.clone(), since, rx };
-    std::thread::spawn(move || {
+    begin(path, if whole { What::Whole } else { What::Again }, wake)
+}
+
+pub(crate) fn begin(path: PathBuf, what: What, wake: impl Fn() + Send + 'static) -> Job {
+    let (p, since, missing) = (Arc::new(Progress::default()), Instant::now(), Arc::new(AtomicBool::new(false)));
+    let (at, progress, is_missing) = (path.clone(), p.clone(), missing.clone());
+    let work = move || {
         // here and not before: a network drive that is gone answers only after a long time
-        let path = path.to_str().filter(|_| whole).map(tidy).unwrap_or(path);
-        let r = scan(&path, whole && is_admin(), &p);
-        let _ = tx.send((r, since.elapsed()));
-        wake();
-    });
-    job
+        let whole = what != What::Again;
+        let around = at.parent().filter(|_| what == What::Around && at.is_file());
+        let at = around.unwrap_or(&at);
+        let at = if whole { sys::tidy_path(at) } else { at.into() };
+        let read = scan(&at, whole && is_admin(), &progress);
+        if read.is_err() && at.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            is_missing.store(true, Relaxed);
+        }
+        (read, since.elapsed())
+    };
+    Job { path, p, since, rx: background::run(work, wake), missing }
 }
 
 /// Lists the drives in a thread of its own: at once those at this computer, then again with each on the network that
 /// answers. Of those `known` before none vanishes while its answer can still come.
 pub fn drives(known: &[Drive], wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Vec<Drive>> {
-    let (tx, rx) = mpsc::channel();
     let known = known.to_vec();
-    std::thread::spawn(move || {
+    let work = move |tx: mpsc::Sender<_>, wake: &dyn Fn()| {
         add_far(sys::near_drives(), sys::far_drives(), &known, Duration::from_secs(10), |all| {
             let _ = tx.send(all);
             wake();
         });
-        drop(tx);
-        // whoever asks whether that was all is told so
-        wake();
-    });
-    rx
+    };
+    // it is called once more at the end: whoever asks whether that was all is told so
+    background::several(work, wake)
 }
 
 /// `far` gives for each drive on the network its path and the question about it. They come last, always in this order.
@@ -247,25 +265,35 @@ mod tests {
     fn drives_on_the_network_come_one_by_one() {
         let drive = |path: &str, free| Drive { path: path.into(), total: 9, free, ..Default::default() };
         let look = |known: &[Drive]| {
-            // Y answers late, X not in time, Z at once
-            let far = [("X", 60_000), ("Y", 300), ("Z", 0)].map(|(path, wait)| {
-                let answer = drive(path, 2);
-                (PathBuf::from(path), move || {
-                    std::thread::sleep(Duration::from_millis(wait));
-                    Some(answer)
-                })
+            // Z answers at once, Y once Z is shown, and X says after that that it is not there
+            let ((x, after_y), (y, after_z), (z, at_once)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+            z.send(()).unwrap();
+            let far = [("X", after_y), ("Y", after_z), ("Z", at_once)].map(|(path, turn): (_, mpsc::Receiver<()>)| {
+                let answer = (path != "X").then(|| drive(path, 2));
+                (PathBuf::from(path), move || turn.recv().ok().and(answer))
             });
             let shown = std::cell::RefCell::new(Vec::new());
-            add_far(vec![drive("C", 2)], far.into(), known, Duration::from_secs(1), |all| {
+            add_far(vec![drive("C", 2)], far.into(), known, Duration::from_secs(60), |all| {
                 let all: Vec<String> = all.iter().map(|d| format!("{}{}", d.path.display(), d.free)).collect();
+                let turn =
+                    |shown: &str, next: &mpsc::Sender<()>| _ = all.contains(&shown.into()).then(|| next.send(()));
+                turn("Z2", &y);
+                turn("Y2", &x);
                 shown.borrow_mut().push(all.join(" "));
             });
             shown.into_inner()
         };
         assert_eq!(look(&[]), ["C2", "C2 Z2", "C2 Y2 Z2", "C2 Y2 Z2"]);
-        // this computer is up to date at once, the others stay until they have answered or the time is over
+        // this computer is up to date at once, the others stay until they have answered or nobody waits any more
         let known = [drive("C", 1), drive("X", 1), drive("Y", 1), drive("Z", 1), drive("W", 1)];
         assert_eq!(look(&known), ["C2 X1 Y1 Z1", "C2 X1 Y1 Z2", "C2 X1 Y2 Z2", "C2 Y2 Z2"]);
+    }
+
+    #[test]
+    fn a_server_that_is_gone_is_not_waited_for() {
+        let (_end, never) = mpsc::channel::<()>();
+        let ask = move || never.recv_timeout(Duration::from_secs(20)).err();
+        assert_eq!(answers(vec![ask], Duration::from_millis(1)).count(), 0);
     }
 
     #[test]
@@ -292,5 +320,19 @@ mod tests {
         let stopped = Progress { stop: true.into(), ..Default::default() };
         assert_eq!(scan(dir, false, &stopped).unwrap_err(), "Abgebrochen.");
         assert!(scan(&dir.join("fehlt"), false, &Progress::default()).is_err());
+    }
+
+    /// What must not be deleted is recognized by the real path, whatever the name of the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_whose_name_is_no_text_are_followed() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("echt");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join(std::ffi::OsStr::from_bytes(b"weg \xFF"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let read = start(link, true, || {}).rx.recv().unwrap();
+        assert_eq!(read.0.unwrap().tree.path, real.canonicalize().unwrap());
     }
 }

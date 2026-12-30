@@ -12,6 +12,7 @@
 //! # Ok::<(), String>(())
 //! ```
 
+mod background;
 pub mod dups;
 pub mod map;
 #[cfg(windows)]

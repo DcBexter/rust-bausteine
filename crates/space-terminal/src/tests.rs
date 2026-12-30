@@ -36,10 +36,12 @@ fn press(v: &mut View, keys: &[KeyCode]) {
 fn settle(v: &mut View) {
     let since = Instant::now();
     v.collect();
-    while v.is_waiting() && v.session.deleting().is_none() {
+    // from then on it is up to the program
+    while v.is_waiting() && v.session.going().next().is_none() {
         assert!(since.elapsed().as_secs() < 20);
         std::thread::sleep(Duration::from_millis(2));
         v.collect();
+        v.actions = v.actions();
     }
 }
 
@@ -167,7 +169,13 @@ fn duplicates_and_deleting_for_good() {
     v.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT));
     settle(&mut v);
     assert!(!picture(&mut v).contains("übrig bleibt"));
-    press(&mut v, &[KeyCode::Char('j')]);
+    // nothing goes yet, and when it is given up here, that is said
+    v.key(KeyCode::Char('j').into());
+    assert!(v.info(80).to_string().starts_with("Kopien werden geprüft …  Esc bricht ab"), "{}", v.info(80));
+    v.key(KeyCode::Esc.into());
+    assert!(picture(&mut v).contains("Nichts wurde gelöscht.") && v.actions().is_empty());
+    press(&mut v, &[KeyCode::Char('D'), KeyCode::Char('j')]);
+    assert!(picture(&mut v).contains("Wird gelöscht …"));
     obey(&mut v);
     let p = picture(&mut v);
     assert!(p.contains("(3) gelöscht") && p.contains("Keine Duplikate"), "{p}");
@@ -287,6 +295,24 @@ fn everything_that_stayed_can_be_read() {
     assert!(v.message.is_none() && v.show == Show::Dups);
 }
 
+/// Of duplicates each has a reason of its own, as it names the copy that is missing.
+#[test]
+fn as_many_reasons_as_files_do_not_hold_it_up() {
+    let mut v = invented();
+    let problems = |i| (format!("Die Kopie fehlt: {}", i % 25_000), PathBuf::from(format!("X:/{i}")));
+    v.told(space::Report { done: String::new(), problems: (0..50_000).map(problems).collect() }, "Nicht alles");
+    let lines = &v.message.as_ref().unwrap().lines;
+    let texts: Vec<&str> = lines.iter().map(|l| &*l.1).collect();
+    assert_eq!(texts[..4], ["Die Kopie fehlt: 0", "X:/0", "X:/25000", "Die Kopie fehlt: 1"]);
+    let paths = lines.iter().filter(|l| l.0 == crate::Kind::Path).count();
+    assert_eq!((lines.len(), paths), (1000, 666));
+    assert_eq!(texts[999], "… und weitere: 49.334");
+    // in a narrow window the title gives way, not the count
+    v.message.as_mut().unwrap().title = "Nicht alles ließ sich löschen".into();
+    let p = picture_of(&mut v, 40, 12);
+    assert!(p.contains("1–9/1000 ") && p.contains("Nicht") && p.contains('…'), "{p}");
+}
+
 /// The names of an ordinary folder, in the narrowest window people have.
 #[test]
 fn nothing_is_cut_off_without_a_sign() {
@@ -315,6 +341,10 @@ fn nothing_is_cut_off_without_a_sign() {
     for text in ["[3,0 GB] AppData", "Kann gefahrlos weg, 3,0 GB", "System Volume Information", "(kein Zugriff)"] {
         assert!(p.contains(text), "{text}: {p}");
     }
+    // in the narrowest window the name comes first, and the line above says the rest
+    v.at = v.rows.iter().position(|&id| id == locked).unwrap();
+    let p = picture_of(&mut v, 40, 20);
+    assert!(p.contains("System V…rmation") && p.contains("Kein Zugriff"), "{p}");
     v.show(Show::Files);
     press(&mut v, &[KeyCode::Down, KeyCode::Down]);
     let p = picture_of(&mut v, 80, 20);
@@ -384,6 +414,132 @@ fn keys_give_way_in_a_narrow_window() {
         let narrowest = picture_of(&mut v, 40, 10);
         assert!(narrowest.contains("Entf Papierkorb  ? alle Tasten"), "{narrowest}");
     }
+}
+
+/// In the narrowest window people have it is still clear which drive is which, and what the keys do.
+#[test]
+fn drives_have_names_in_a_narrow_window() {
+    let drive = |path: &str, label: &str, free: u64| space::scan::Drive {
+        path: path.into(),
+        label: label.into(),
+        total: 1000 << 30,
+        free: free << 30,
+        ..Default::default()
+    };
+    let mut v = view();
+    let drives =
+        vec![drive("C:\\", "Windows", 60), drive("D:\\", "Daten von allen Rechnern", 400), drive("E:\\", "", 999)];
+    v.session.invent(drives, Builder::new("C:\\").build(), Duration::ZERO);
+    let p = picture_of(&mut v, 40, 10);
+    for text in
+        ["C:\\  Windows", "D:\\  Date…nern", "E:\\", "94,0 %", "60,0 GB frei", "Enter einlesen  g Ordner angeben"]
+    {
+        assert!(p.contains(text), "{text}: {p}");
+    }
+    let p = picture_of(&mut v, 80, 10);
+    assert!(p.contains("Daten von allen Rechnern") && p.contains('█'), "{p}");
+
+    // none at all, and nothing that still looks for one
+    let mut v = view();
+    v.session.invent(Vec::new(), Builder::new("C:\\").build(), Duration::ZERO);
+    assert!(picture_of(&mut v, 40, 10).contains("Kein Laufwerk gefunden"));
+}
+
+/// What a line above the list says is there to its end, as well as the way to stop.
+#[test]
+fn hints_are_whole_in_a_narrow_window() {
+    let mut v = invented();
+    settle(&mut v);
+    press(&mut v, &[KeyCode::Char('d'), KeyCode::Enter]);
+    let p = picture_of(&mut v, 40, 10);
+    assert!(p.contains("Kommt in den Papierkorb …") && p.contains("0/1  Esc bricht ab"), "{p}");
+    let Some(Action::Delete { paths, .. }) = v.actions().pop() else { panic!() };
+    v.session.deleted(vec![Outcome { path: paths[0].clone(), left: Left::Nothing, why: None }]);
+    settle(&mut v);
+    let p = picture_of(&mut v, 40, 10);
+    let (a, b) = ("90 B im Papierkorb. Der Platz wird frei,", "sobald er geleert ist.");
+    assert!(p.contains(a) && p.contains(b), "{p}");
+    v.show(Show::Files);
+    press(&mut v, &[KeyCode::Up]);
+    assert!(picture_of(&mut v, 24, 10).contains("Größte Dateien   1 Datei"));
+}
+
+/// Every column but the bar and the share, which go with what an entry takes up.
+#[test]
+fn a_key_sorts_by_the_next_column() {
+    // Beta 25 (one file, new), alpha 30 (two files, old), c 5
+    let mut b = Builder::new("X:");
+    let beta = b.add(0, "Beta", Kind::Folder, 0);
+    let alpha = b.add(0, "alpha", Kind::Folder, 0);
+    for (dir, name, size, time) in [
+        (beta, "c.txt", 25, 900_000_000),
+        (alpha, "b.txt", 20, 1),
+        (alpha, "a.bin", 10, 5),
+        (0, "d.log", 5, 500_000_000),
+    ] {
+        b.add(dir, name, Kind::File(size), time);
+    }
+    let mut v = view();
+    v.session.invent(Vec::new(), b.build(), Duration::ZERO);
+    v.session.read("X:".as_ref());
+    v.collect();
+    let names = |v: &View| {
+        let tree = v.session.tree().unwrap();
+        v.rows.iter().map(|&i| tree.name(i).into_owned()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(names(&v), "alpha Beta d.log");
+    assert!(picture(&mut v).contains("Belegt ▼"));
+    press(&mut v, &[KeyCode::Down]);
+    let beta = v.rows[v.at];
+    let (next, turn) = (KeyCode::Char('t'), KeyCode::Char('T'));
+    for (key, head, wanted) in [
+        (next, "Name ▲", "alpha Beta d.log"),
+        (turn, "Name ▼", "d.log Beta alpha"),
+        (next, "Geändert ▼", "Beta d.log alpha"),
+        (next, "Dateien ▼", "alpha Beta d.log"),
+        (turn, "Dateien ▲", "d.log Beta alpha"),
+        (next, "Belegt ▼", "alpha Beta d.log"),
+        (turn, "Belegt ▲", "d.log Beta alpha"),
+    ] {
+        press(&mut v, &[key]);
+        assert_eq!(names(&v), wanted, "{head}");
+        assert_eq!(v.rows[v.at], beta, "the same stays chosen");
+        // in the narrowest window as well one sees by what
+        for width in [40, 80, 110] {
+            let p = picture_of(&mut v, width, 10);
+            assert!(p.contains(head) && p.matches(['▲', '▼']).count() == 1 && p.contains("Beta"), "{width}: {p}");
+        }
+    }
+    // each list has its own
+    press(&mut v, &[KeyCode::Char('f')]);
+    assert_eq!(names(&v), "c.txt b.txt a.bin d.log");
+    press(&mut v, &[next]);
+    assert_eq!(names(&v), "a.bin b.txt c.txt d.log");
+    let p = picture(&mut v);
+    assert!(p.contains("Alle Dateien") && !p.contains("Größte"), "{p}");
+    press(&mut v, &[next, next]);
+    assert!(picture(&mut v).contains("Größte Dateien") && names(&v) == "c.txt b.txt a.bin d.log");
+    let id = |v: &View, name: &str| v.rows[names(v).split(' ').position(|n| n == name).unwrap()];
+    let pairs = [["b.txt", "a.bin"], ["d.log", "c.txt"]].map(|pair| pair.map(|n| id(&v, n)).to_vec());
+    v.session.invent_dups(pairs.map(|ids| space::dups::Group { size: 5, ids }).into());
+    v.show(Show::Dups);
+    press(&mut v, &[next]);
+    assert_eq!(names(&v), "a.bin b.txt c.txt d.log");
+    press(&mut v, &[turn]);
+    assert_eq!(names(&v), "d.log c.txt b.txt a.bin");
+    press(&mut v, &[next]);
+    assert!(names(&v).starts_with("c.txt d.log"));
+    for (width, head) in [(40, "Geändert ▼"), (110, "Geändert ▼")] {
+        let p = picture_of(&mut v, width, 10);
+        assert!(p.contains(head) && p.contains("2 ×"), "{p}");
+    }
+    // where hardly anything fits, the entries matter more than the heads
+    assert!(!picture_of(&mut v, 40, 7).contains('▼'));
+    // at the drives there is nothing to sort, and in the search it is a letter
+    press(&mut v, &[KeyCode::Char('/'), next]);
+    assert_eq!(v.query, "t");
+    press(&mut v, &[KeyCode::Esc, KeyCode::Esc]);
+    assert!(v.session.tree().is_none() && !v.key(next.into()));
 }
 
 /// `cargo test -p space-terminal pictures -- --ignored --nocapture` shows how it looks.
@@ -456,6 +612,7 @@ fn the_question_is_seen_as_a_whole_or_nothing_goes() {
     }
     picture_of(&mut v, 80, 14);
     v.key(KeyCode::Char('j').into());
+    settle(&mut v);
     assert_eq!(obey(&mut v).len(), 1);
     assert!(names.iter().filter(|name| dir.join(name).exists()).eq(&["bleibt"]));
 }
@@ -477,6 +634,39 @@ fn a_search_ends_behind_the_question() {
     assert!(v.actions().is_empty() && picture(&mut v).contains("keine Datei übrig bleibt: 1"), "{}", picture(&mut v));
     press(&mut v, &[KeyCode::Char('j')]);
     assert_eq!(v.actions().len(), 1);
+}
+
+/// The program only asks what to do after a key, and the next one comes late. By then the copy that was to stay is gone, so
+/// the other one must not go.
+#[test]
+fn a_yes_does_not_wait_for_the_next_key() {
+    let (_keep, dir) = folder();
+    ["a", "b"].iter().for_each(|name| std::fs::write(dir.join(name), vec![1; 9_000]).unwrap());
+    let mut v = view();
+    v.go_to(&dir);
+    settle(&mut v);
+    v.session.find_dups(1);
+    settle(&mut v);
+    let same: Vec<_> = v.session.groups().unwrap().iter().filter(|g| g.size == 9_000).collect();
+    let (one, tree) = (same[0].ids[0], v.session.tree().unwrap());
+    let other = if tree.name(one) == "a" { "b" } else { "a" };
+    v.session.ask(vec![one], Way::ForGood);
+    settle(&mut v);
+    picture(&mut v);
+    v.key(KeyCode::Char('j').into());
+    assert_eq!(v.actions(), []);
+    let since = Instant::now();
+    while since.elapsed().as_millis() < 300 {
+        std::thread::sleep(Duration::from_millis(100));
+        picture(&mut v);
+    }
+    std::fs::remove_file(dir.join(other)).unwrap();
+    // what was seen of it counts for a second, also when a busy computer looks late
+    std::thread::sleep(Duration::from_millis(1200));
+    v.key(KeyCode::Down.into());
+    assert_eq!(v.actions(), []);
+    settle(&mut v);
+    assert!(v.actions().is_empty() && !v.session.is_busy() && picture(&mut v).contains("fehlt"), "{}", picture(&mut v));
 }
 
 #[test]

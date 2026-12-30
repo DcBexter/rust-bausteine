@@ -17,7 +17,7 @@ term.draw(|f| view.draw(f, area))?; // auch ohne Taste, solange view.is_waiting(
 if !view.key(key) {
     // die Taste ist für das Programm: q, Tab, Ziffern, und Esc, wenn es nicht mehr weiter zurückgeht
 }
-for action in view.actions() {
+for action in view.actions() { // auch nach jedem Zeichnen ohne Taste, sonst verfällt die Prüfung vor dem Löschen von Duplikaten
     // wie bei space-window, danach view.session.deleted(…)
 }
 ```
@@ -31,9 +31,10 @@ for action in view.actions() {
 | `f`, `u` | größte Dateien, Duplikate |
 | Leertaste, `a` | Duplikate markieren, alle bis auf die neueste |
 | Entf oder `d`, Umschalt+Entf oder `D` | in den Papierkorb, endgültig löschen |
+| `t`, `T` | nach der nächsten Spalte sortieren, Richtung umkehren |
 | `o`, `e`, `c` | öffnen, im Ordner zeigen, Pfad kopieren |
 | `m` | zum Zeichen des Programms |
 | `r`, `g` | neu einlesen, Ordner angeben |
 | `?` | alle Tasten |
 
-Endgültig gelöscht wird erst nach `j` (englisch `y`), die Eingabetaste genügt dafür nicht. Ein Ja zählt erst, wenn die Frage ganz zu sehen war, in einem zu kleinen Terminal also nicht. Hat das Programm eine eigene Hilfe, überlässt ihm `view.own_help = true` die Taste `?`, und `keys()` nennt ihm alle Tasten der Ansicht. Bleibt etwas stehen, zeigt ein Kasten zum Blättern jeden Pfad mit dem Grund. In `[ ]` vor dem Namen steht, was davon nach den Zeichen des Programms weg kann. Passt ein Name nicht, fehlt seine Mitte, den ganzen Pfad der Zeile zeigt die Zeile über der Liste.
+Endgültig gelöscht wird erst nach `j` (englisch `y`), die Eingabetaste genügt dafür nicht. Ein Ja zählt erst, wenn die Frage ganz zu sehen war, in einem zu kleinen Terminal also nicht. Hat das Programm eine eigene Hilfe, überlässt ihm `view.own_help = true` die Taste `?`, und `keys()` nennt ihm alle Tasten der Ansicht. Bleibt etwas stehen, zeigt ein Kasten zum Blättern die Pfade mit dem Grund, höchstens 1.000 Zeilen. In `[ ]` vor dem Namen steht, was davon nach den Zeichen des Programms weg kann. Passt ein Name nicht, fehlt seine Mitte, den ganzen Pfad der Zeile zeigt die Zeile über der Liste. Dort steht auch „Kein Zugriff“, wenn neben dem Namen kein Platz dafür ist.

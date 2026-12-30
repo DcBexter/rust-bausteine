@@ -88,6 +88,8 @@ pub enum By {
     Files,
     Dirs,
     Time,
+    /// The path of the folder it lies in. Those in the same one always come by name, from A.
+    Folder,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,14 +102,16 @@ impl Order {
     pub fn compare(self, tree: &Tree, a: u32, b: u32) -> Ordering {
         let (x, y) = (tree.node(a), tree.node(b));
         let o = match self.by {
-            By::Name => low(tree.name_bytes(a)).cmp(low(tree.name_bytes(b))),
+            By::Name => names(tree, a, b),
             By::Size => x.size.cmp(&y.size),
             By::Alloc => x.alloc.cmp(&y.alloc),
             By::Files => (x.files, x.dirs).cmp(&(y.files, y.dirs)),
             By::Dirs => x.dirs.cmp(&y.dirs),
             By::Time => x.mtime.cmp(&y.mtime),
+            By::Folder => paths(tree, x.parent, y.parent),
         };
         let o = if self.up { o } else { o.reverse() };
+        let o = o.then_with(|| if self.by == By::Folder { names(tree, a, b) } else { Ordering::Equal });
         // otherwise rows would change places when the list is made again
         o.then_with(|| y.size.cmp(&x.size)).then(a.cmp(&b))
     }
@@ -116,8 +120,24 @@ impl Order {
         ids.par_sort_unstable_by(|&a, &b| self.compare(tree, a, b));
     }
 
-    /// Something that is the smaller the earlier an entry stands in the list, as far as one number can say it.
-    fn key(self, tree: &Tree, id: u32) -> u64 {
+    /// As `compare`, but for many entries by their folders the paths are only looked at once.
+    pub(crate) fn comparer(self, tree: &Tree) -> impl Fn(u32, u32) -> Ordering + Sync + '_ {
+        let places = self.places(tree);
+        let place = move |i| places.get(tree.node(i).parent as usize).copied();
+        move |a, b| {
+            let o = place(a).cmp(&place(b));
+            if self.up { o } else { o.reverse() }.then_with(|| self.compare(tree, a, b))
+        }
+    }
+
+    /// Those of the folders, when they are asked for.
+    fn places(self, tree: &Tree) -> Vec<u32> {
+        if self.by == By::Folder { places(tree) } else { Vec::new() }
+    }
+
+    /// Something that is the smaller the earlier an entry stands in the list, as far as one number can say it. `places` are
+    /// those of the folders, for `By::Folder`.
+    fn key(self, tree: &Tree, places: &[u32], id: u32) -> u64 {
         let n = tree.node(id);
         let up = match self.by {
             By::Name => {
@@ -130,9 +150,41 @@ impl Order {
             By::Files => u64::from(n.files) << 32 | u64::from(n.dirs),
             By::Dirs => n.dirs.into(),
             By::Time => n.mtime.into(),
+            By::Folder => places[n.parent as usize].into(),
         };
         if self.up { up } else { !up }
     }
+}
+
+fn names(tree: &Tree, a: u32, b: u32) -> Ordering {
+    low(tree.name_bytes(a)).cmp(low(tree.name_bytes(b)))
+}
+
+/// Two folders by their paths, each before what is in it.
+fn paths(tree: &Tree, a: u32, b: u32) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let (deep_a, deep_b) = (tree.up(a).count(), tree.up(b).count());
+    // from the same depth up to where they part
+    let (a, b) = (tree.up(a).skip(deep_a.saturating_sub(deep_b)), tree.up(b).skip(deep_b.saturating_sub(deep_a)));
+    let parted = a.zip(b).take_while(|(a, b)| a != b).last();
+    parted.map_or(deep_a.cmp(&deep_b), |(a, b)| names(tree, a, b).then(a.cmp(&b)))
+}
+
+/// Of each folder where it stands when all are sorted by their paths.
+fn places(tree: &Tree) -> Vec<u32> {
+    let mut places = vec![0; tree.len()];
+    let mut open = vec![tree.root];
+    for place in 0.. {
+        let Some(dir) = open.pop() else { break };
+        places[dir as usize] = place;
+        let before = open.len();
+        open.extend(tree.kids(dir).iter().copied().filter(|&i| tree.node(i).is_dir()));
+        // the first one is taken next
+        open[before..].sort_unstable_by(|&a, &b| names(tree, b, a).then(b.cmp(&a)));
+    }
+    places
 }
 
 fn low(name: &[u8]) -> impl Iterator<Item = u8> + '_ {
@@ -155,20 +207,18 @@ pub fn files(tree: &Tree, query: &Query, only: Option<u32>, order: Order, most: 
         let n = tree.node(i);
         n.flags & (DIR | GONE) == 0 && only.is_none_or(|e| n.ext == e) && query.fits(tree.name_bytes(i))
     };
+    let places = order.places(tree);
+    let key = |i: u32| order.key(tree, &places, i);
     // Of millions of hits nearly all come too late to be shown. A few of them tell how far the list will reach, and what
     // lies far behind that is only counted.
     let step = (tree.len() / 50_000).max(1);
-    let mut some: Vec<u64> = (0..tree.len() / step)
-        .into_par_iter()
-        .map(|i| (i * step) as u32)
-        .filter(|&i| fits(i))
-        .map(|i| order.key(tree, i))
-        .collect();
+    let mut some: Vec<u64> =
+        (0..tree.len() / step).into_par_iter().map(|i| (i * step) as u32).filter(|&i| fits(i)).map(key).collect();
     let enough = most / step + most / step / 4 + 100;
     let last = if some.len() > enough { *some.select_nth_unstable(enough).1 } else { u64::MAX };
-    let mut hits = up_to(tree, last, order, &fits);
+    let mut hits = up_to(tree, last, &key, &fits);
     if hits.0.len() < most.min(hits.1) {
-        hits = up_to(tree, u64::MAX, order, &fits);
+        hits = up_to(tree, u64::MAX, &key, &fits);
     }
     let (mut list, found, alloc) = hits;
     let full = |a: &(u64, u32), b: &(u64, u32)| a.0.cmp(&b.0).then_with(|| order.compare(tree, a.1, b.1));
@@ -178,13 +228,18 @@ pub fn files(tree: &Tree, query: &Query, only: Option<u32>, order: Order, most: 
 }
 
 /// The hits whose key is not above `last`, and of all of them how many there are and what they take up.
-fn up_to(tree: &Tree, last: u64, order: Order, fits: &(impl Fn(u32) -> bool + Sync)) -> (Vec<(u64, u32)>, usize, u64) {
+fn up_to(
+    tree: &Tree,
+    last: u64,
+    key: &(impl Fn(u32) -> u64 + Sync),
+    fits: &(impl Fn(u32) -> bool + Sync),
+) -> (Vec<(u64, u32)>, usize, u64) {
     const STEP: usize = 1 << 14;
     let piece = |at: usize| {
         let (mut list, mut found, mut alloc) = (Vec::new(), 0, 0u64);
         for i in (at * STEP..((at + 1) * STEP).min(tree.len())).map(|i| i as u32).filter(|&i| fits(i)) {
             (found, alloc) = (found + 1, alloc.saturating_add(tree.node(i).alloc));
-            let key = order.key(tree, i);
+            let key = key(i);
             if key <= last {
                 list.push((key, i));
             }
@@ -257,12 +312,21 @@ mod tests {
     #[test]
     fn the_first_ones_of_many() {
         let mut b = Builder::new("X:");
+        let mut dirs = vec![0];
+        for i in 0..40 {
+            dirs.push(b.add(dirs[i / 3], &format!("ordner {}", i % 7), Kind::Folder, 0));
+        }
         for i in 0..5000u32 {
             let dice = i.wrapping_mul(2_654_435_761) >> 20;
-            b.add(0, &format!("{:x}datei{}", dice % 7, dice % 900), Kind::File(u64::from(dice % 1000)), dice % 50);
+            b.add(
+                dirs[dice as usize % 41],
+                &format!("{:x}datei{}", dice % 7, dice % 900),
+                Kind::File(u64::from(dice % 1000)),
+                dice % 50,
+            );
         }
         let t = b.build();
-        for by in [By::Name, By::Size, By::Alloc, By::Files, By::Dirs, By::Time] {
+        for by in [By::Name, By::Size, By::Alloc, By::Files, By::Dirs, By::Time, By::Folder] {
             for up in [true, false] {
                 let order = Order { by, up };
                 let mut all: Vec<u32> = t.files().collect();

@@ -49,9 +49,13 @@ jobs:
             sleep 30
           done
           echo "::warning::In $REPO kam in 90 Minuten kein Branch mit Neuerungen"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      # nur diese eine Datei und ohne checkout: Neben dem Schlüssel läuft keine weitere Action
+      - name: Skript holen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/ablauf/neuerungen_mergen.py?ref=$GITHUB_SHA" \
+            -H 'Accept: application/vnd.github.raw' > neuerungen_mergen.py
       # mit owner gilt das Token für jedes Repo, in dem die App installiert ist
       - name: Als App anmelden
         id: app
@@ -64,6 +68,6 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-statuses: read
-      - run: python3 ablauf/neuerungen_mergen.py
+      - run: python3 neuerungen_mergen.py --mergen
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

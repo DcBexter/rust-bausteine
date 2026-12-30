@@ -383,14 +383,7 @@ impl Job<'_> {
                 match info {
                     None => gone.skip(&node.path, name, Why::Denied),
                     Some(info) if info.enters() => found.extend(self.below(&node, name, info, gone)),
-                    Some(info) => {
-                        if (self.which)(&Entry::new(&node.path, name, info)) {
-                            match keep(info) {
-                                Some(why) => gone.skip(&node.path, name, why),
-                                None => names.push(name.to_os_string()),
-                            }
-                        }
-                    }
+                    Some(info) => names.extend(self.file(&node, name, info, gone)),
                 }
                 !self.stopped()
             }),
@@ -409,6 +402,18 @@ impl Job<'_> {
             }
         }
         self.release(node, gone);
+    }
+
+    /// The name of a file that goes, if it does.
+    fn file(&self, node: &Node, name: &OsStr, info: &Info, gone: &mut Gone) -> Option<OsString> {
+        if !(self.which)(&Entry::new(&node.path, name, info)) {
+            return None;
+        }
+        if let Some(why) = keep(info) {
+            gone.skip(&node.path, name, why);
+            return None;
+        }
+        Some(name.to_os_string())
     }
 
     /// A subfolder that is looked into, if it is.

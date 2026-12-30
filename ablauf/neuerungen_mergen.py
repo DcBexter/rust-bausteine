@@ -1,5 +1,7 @@
 """Bringt nach einem Release den Branch „neuerungen-<Tag>“ nach main, in allen öffentlichen Repos, in denen die GitHub-App
-installiert ist. Aufruf in neuerungen.yml mit dem Token der App: python3 ablauf/neuerungen_mergen.py
+installiert ist. Das macht neuerungen.yml mit dem Token der App: python3 ablauf/neuerungen_mergen.py --mergen
+Ohne --mergen geschieht nichts, denn der Aufruf ändert sofort fremde Repos. Von Hand besser den Ablauf starten:
+  gh workflow run neuerungen.yml -R DcBexter/rust-bausteine
 Den Branch schiebt rust-aufraeumen.yml aus dem Programm hoch. Hier entsteht daraus der PR, und zwar als App: Bei einem PR von
 GITHUB_TOKEN hielte GitHub die Prüfungen an, bis ein Mensch sie freigibt."""
 import json, subprocess, sys, time
@@ -7,6 +9,7 @@ import json, subprocess, sys, time
 OURS = "Vom zentralen Ablauf in rust-bausteine angelegt."
 BODY = f"{OURS} Er mergt ihn selbst, sobald die Pflichtprüfungen grün sind."
 PAUSE, ROUNDS = 20, 105  # zusammen 35 Minuten
+MOST_FILES = 300  # mehr nennt GitHub beim Vergleichen nicht, auch nicht auf weiteren Seiten
 
 
 class GhError(Exception):
@@ -14,7 +17,10 @@ class GhError(Exception):
 
 
 def gh(*args):
-    done = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8")
+    try:
+        done = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8")
+    except FileNotFoundError:
+        raise GhError("gh ist nicht installiert") from None
     if done.returncode:
         raise GhError(f"{done.stderr.strip()} {done.stdout.strip()}".strip())
     return done.stdout
@@ -61,6 +67,8 @@ def candidate(repo):
     files = api(f"repos/{name}/compare/{main}...{sha}")["files"]
     if not files:
         return None
+    if len(files) >= MOST_FILES:
+        raise GhError(f"{branch} ändert zu viele Dateien, um alle zu prüfen. Bitte von Hand mergen")
     if other := foreign(files):
         raise GhError(f"{branch} ändert mehr als die Neuerungen: {', '.join(other[:5])}")
     title = f"chore: Neuerungen von {tag} zusammengeführt"
@@ -96,31 +104,51 @@ def red(job):
             and result(check) in ("FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED")]
 
 
-def main():
-    failed, jobs = False, []
-    installed = repos()
+def candidates():
+    """In jedem Repo der PR, der zu mergen ist"""
+    try:
+        installed = repos()
+    except GhError as error:
+        print(f"::error::GitHub gibt die Repos der App nicht heraus, gebraucht wird ihr Token als GH_TOKEN: {' '.join(str(error).split())}")
+        sys.exit(1)
     print(f"{len(installed)} öffentliche Repos: {', '.join(repo['name'] for repo in installed)}")
+    jobs = []
     for repo in installed:
         try:
             if job := candidate(repo):
                 jobs.append(job | {"main": repo["default_branch"]})
         except GhError as error:
             print(f"::warning::{repo['full_name']}: {error}")
+    return jobs
+
+
+def attempt(job, last):
+    """Ob der Lauf dadurch rot wird. None, solange der PR noch auf etwas wartet"""
+    link = f"https://github.com/{job['repo']}/pull/{job['number']}"
+    problem = merge(job)
+    if problem is None:
+        print(f"Gemergt: {link}")
+        return False
+    if names := red(job):
+        problem = f"nicht bestanden: {', '.join(names)}"
+    elif job["new"] and not last:
+        return None
+    # Eine Mail reicht: Beim nächsten Lauf ist der PR nicht mehr neu
+    print(f"::{'error' if job['new'] else 'warning'}::{link} nicht gemergt: {' '.join(problem.split())}")
+    return job["new"]
+
+
+def main(*args):
+    if {"-h", "--help"} & set(args):
+        print(__doc__)
+        return
+    if args != ("--mergen",):
+        sys.exit(__doc__)
+    failed, jobs = False, candidates()
     for round in range(ROUNDS):
-        for job in jobs[:]:
-            link = f"https://github.com/{job['repo']}/pull/{job['number']}"
-            problem = merge(job)
-            if problem is None:
-                print(f"Gemergt: {link}")
-            elif names := red(job):
-                problem = f"nicht bestanden: {', '.join(names)}"
-            elif job["new"] and round < ROUNDS - 1:
-                continue
-            jobs.remove(job)
-            if problem:
-                # Eine Mail reicht: Beim nächsten Lauf ist der PR nicht mehr neu
-                print(f"::{'error' if job['new'] else 'warning'}::{link} nicht gemergt: {' '.join(problem.split())}")
-                failed |= job["new"]
+        done = [(job, attempt(job, round == ROUNDS - 1)) for job in jobs]
+        failed |= any(result for _, result in done)
+        jobs = [job for job, result in done if result is None]
         if not jobs:
             break
         time.sleep(PAUSE)
@@ -129,4 +157,5 @@ def main():
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
-    main()
+    sys.stderr.reconfigure(encoding="utf-8")
+    main(*sys.argv[1:])

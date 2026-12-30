@@ -296,22 +296,19 @@ pub(crate) fn id(file: &File) -> Option<FileId> {
     shared_id(number, standard.EndOfFile, basic.LastWriteTime)
 }
 
-/// Attributes and the kind of reparse point, in our words.
-fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
-    let has = |attribute: u32| attributes & attribute != 0;
-    let reparse = has(FILE_ATTRIBUTE_REPARSE_POINT);
+/// What a file or folder of Windows stands for, see `Entry::is_link` and `Entry::is_cloud`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marks {
+    pub is_link: bool,
+    pub is_cloud: bool,
+}
+
+/// Reads it from the attributes and the tag of the reparse point, zero when that is not known. For whoever gets them in
+/// another way than by `walk`, as from the file table: so there is one rule for what a cloud keeps.
+pub fn marks(attributes: u32, tag: u32) -> Marks {
+    let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
     // Bit 29 of the tag: stands for another place (symbolic link, junction). Without a tag nobody knows.
-    let link = reparse && (tag == 0 || tag & 0x2000_0000 != 0);
-    let remote = has(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE);
-    // Kinds that are plain files of this computer. The last one starts an app from the store.
-    let plain = matches!(
-        tag,
-        IO_REPARSE_TAG_WOF
-            | IO_REPARSE_TAG_DEDUP
-            | IO_REPARSE_TAG_SIS
-            | IO_REPARSE_TAG_WCI
-            | IO_REPARSE_TAG_APPEXECLINK
-    );
+    let is_link = reparse && (tag == 0 || tag & 0x2000_0000 != 0);
     // Kinds of programs that keep the content elsewhere: clouds have 16 tags, storage programs their own.
     // Numbers without the highest bit are not from Microsoft, and nearly all of them belong to storage programs.
     let kept = tag & 0x8000_0000 == 0
@@ -322,17 +319,39 @@ fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
                 | IO_REPARSE_TAG_HSM
                 | IO_REPARSE_TAG_HSM2
                 | IO_REPARSE_TAG_STORAGE_SYNC
+                | STORAGE_SYNC_FOLDER
                 | IO_REPARSE_TAG_FILE_PLACEHOLDER
                 | IO_REPARSE_TAG_PROJFS
         );
-    let cloud = !link && (remote || (reparse && kept));
+    Marks { is_link, is_cloud: !is_link && (attributes & REMOTE != 0 || (reparse && kept)) }
+}
+
+/// The one of Azure File Sync for folders, which `windows-sys` does not know yet.
+const STORAGE_SYNC_FOLDER: u32 = 0x9000_0027;
+
+/// The content is not on this computer.
+const REMOTE: u32 = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
+
+/// Attributes and the kind of reparse point, in our words.
+fn facts(attributes: u32, tag: u32, bytes: i64, on_disk: i64) -> Info {
+    let has = |attribute: u32| attributes & attribute != 0;
+    let Marks { is_link: link, is_cloud: cloud } = marks(attributes, tag);
+    // Kinds that are plain files of this computer. The last one starts an app from the store.
+    let plain = matches!(
+        tag,
+        IO_REPARSE_TAG_WOF
+            | IO_REPARSE_TAG_DEDUP
+            | IO_REPARSE_TAG_SIS
+            | IO_REPARSE_TAG_WCI
+            | IO_REPARSE_TAG_APPEXECLINK
+    );
     Info {
         folder: has(FILE_ATTRIBUTE_DIRECTORY),
         link,
         // Sockets, and what nobody here knows.
-        special: reparse && !link && !cloud && !plain,
+        special: has(FILE_ATTRIBUTE_REPARSE_POINT) && !link && !cloud && !plain,
         cloud,
-        remote,
+        remote: has(REMOTE),
         readonly: has(FILE_ATTRIBUTE_READONLY),
         hidden: has(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
         bytes: bytes.max(0) as u64,
@@ -473,32 +492,27 @@ fn entries(
         let mut info = facts(entry.FileAttributes, tag, entry.EndOfFile, entry.AllocationSize);
         times(&mut info, [entry.LastWriteTime, entry.CreationTime, entry.ChangeTime]);
         let shown = name_of(name, &mut text, &mut exact);
-        if !info.folder && !info.link {
-            // Of compressed and sparse files the listing does not say what they really take up.
-            if entry.FileAttributes & PACKED != 0 {
-                info.on_disk = open_child(dir, shown, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE)
-                    .ok()
-                    .and_then(|file| packed_size(&file))
-                    .unwrap_or(info.on_disk);
-            }
-            if class != FileFullDirectoryInformation {
-                let high = if long { u128::from(rest[10]) << 64 } else { 0 };
-                info.file = volume.file(high | u128::from(rest[9]), entry.EndOfFile, entry.LastWriteTime);
-            }
+        let content = !info.folder && !info.link;
+        // Of compressed and sparse files the listing does not say what they really take up.
+        if content && entry.FileAttributes & PACKED != 0 {
+            info.on_disk = open_child(dir, shown, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_NON_DIRECTORY_FILE)
+                .ok()
+                .and_then(|file| packed_size(&file))
+                .unwrap_or(info.on_disk);
+        }
+        if content && class != FileFullDirectoryInformation {
+            let high = rest.get(10).filter(|_| long).map_or(0, |&high| u128::from(high) << 64);
+            info.file = volume.file(high | u128::from(rest[9]), entry.EndOfFile, entry.LastWriteTime);
         }
         each(shown, Some(&info))
     })
 }
 
-/// One call per batch, until Windows says there is no more. `each` gets every entry with its name and the memory it
-/// lies in, and returns whether to go on.
-#[allow(clippy::type_complexity)]
-fn batches(
-    dir: &Handle,
-    buf: &mut [u64],
-    class: FILE_INFORMATION_CLASS,
-    each: &mut dyn FnMut(&FILE_FULL_DIR_INFORMATION, &[u16], &[u64]) -> bool,
-) -> Result<(), Failed> {
+/// Gets every entry with its name and the memory it lies in, and returns whether to go on.
+type EachRaw<'a> = dyn FnMut(&FILE_FULL_DIR_INFORMATION, &[u16], &[u64]) -> bool + 'a;
+
+/// One call per batch, until Windows says there is no more.
+fn batches(dir: &Handle, buf: &mut [u64], class: FILE_INFORMATION_CLASS, each: &mut EachRaw<'_>) -> Result<(), Failed> {
     let mut first = true;
     loop {
         let mut io = IO_STATUS_BLOCK::default();
@@ -526,19 +540,23 @@ fn batches(
             return Err(fail(status_error(status)));
         }
         first = false;
-        let mut rest = buf.get(..io.Information.div_ceil(8)).unwrap_or(buf);
-        loop {
-            let Some((entry, name, next)) = entry(rest, class) else {
-                return Err(Failed::Later(io::ErrorKind::InvalidData.into()));
-            };
-            if !is_dot(name) && !each(&entry, name, rest) {
-                return Ok(());
-            }
-            match next {
-                Some(next) => rest = next,
-                None => break,
-            }
+        if !batch(buf.get(..io.Information.div_ceil(8)).unwrap_or(buf), class, each)? {
+            return Ok(());
         }
+    }
+}
+
+/// The entries of one batch. False when `each` wants no more.
+fn batch(mut rest: &[u64], class: FILE_INFORMATION_CLASS, each: &mut EachRaw<'_>) -> Result<bool, Failed> {
+    loop {
+        let Some((entry, name, next)) = entry(rest, class) else {
+            return Err(Failed::Later(io::ErrorKind::InvalidData.into()));
+        };
+        if !is_dot(name) && !each(&entry, name, rest) {
+            return Ok(false);
+        }
+        let Some(next) = next else { return Ok(true) };
+        rest = next;
     }
 }
 
@@ -785,6 +803,9 @@ mod tests {
         assert_eq!(of(0, 0), (true, false, false), "unknown");
         assert_eq!(of(0, 0x9000_601A), (false, true, false), "OneDrive, content is here");
         assert_eq!(of(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0x9000_601A), (false, true, true), "OneDrive, it is not");
+        assert_eq!(of(0, 0x8000_001E), (false, true, false), "a file of Azure File Sync");
+        assert_eq!(of(0, 0x9000_0027), (false, true, false), "a folder of Azure File Sync");
+        assert_eq!(of(0, 0x8000_0013), (false, false, false), "deduplicated by the server");
         assert_eq!(of(0, 0x44), (false, true, false), "a storage program that is not from Microsoft");
         assert_eq!(of(0, IO_REPARSE_TAG_WOF), (false, false, false), "compressed by Windows");
         assert_eq!(of(0, IO_REPARSE_TAG_APPEXECLINK), (false, false, false), "starts an app from the store");

@@ -62,6 +62,15 @@ jobs:
       - uses: $/ablauf/pruefen
       # ohne Features bindet das Crate nichts ein
       - run: cargo clippy --locked -p rust-bausteine --all-features -- -D warnings
+      # Verweise in der Doku, die ins Leere gehen
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # was in files mit #[ignore] markiert ist, weil es Papierkorb und Laufwerke des Rechners anfasst
+      - shell: bash
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP" # wie in ablauf/pruefen
+          cargo test -p files --lib --locked -- --ignored
       # echte Setups mit installer/basis.iss: Update ohne Fragen, neue Option, Abbruch
       - if: runner.os == 'Windows'
         shell: pwsh

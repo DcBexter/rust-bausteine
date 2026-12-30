@@ -16,7 +16,10 @@ use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::Storage::FileSystem::{BusTypeNvme, GetDiskFreeSpaceExW, GetVolumeInformationW};
+use windows_sys::Win32::Storage::FileSystem::{
+    BusTypeNvme, FILE_ATTRIBUTE_DIRECTORY, GetDiskFreeSpaceExW, GetFileAttributesExW, GetFileExInfoStandard,
+    GetVolumeInformationW, WIN32_FILE_ATTRIBUTE_DATA,
+};
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
@@ -66,6 +69,11 @@ pub fn tidy(path: &str) -> PathBuf {
         let text = path.to_str().map(|p| p.trim_end_matches('\\').into());
         text.unwrap_or(path)
     })
+}
+
+/// The same for a path that need not be text. Such a one stays as it is: the rest of the way needs text.
+pub fn tidy_path(path: &Path) -> PathBuf {
+    path.to_str().map_or_else(|| path.into(), tidy)
 }
 
 /// The path as Windows takes it without its limit of 260 characters.
@@ -225,6 +233,24 @@ pub fn space(path: &Path) -> Option<(u64, u64)> {
     // SAFETY: the text ends with 0, the numbers live through the call
     let ok = unsafe { GetDiskFreeSpaceExW(wide(path).as_ptr(), null_mut(), &mut total, &mut free) };
     (ok != 0).then_some((total, free))
+}
+
+/// Size of a file and when it was written, in seconds since 1970. `None` for a folder, and when nobody can say.
+///
+/// By way of `std::fs` it is opened, and there the threads wait for each other in a folder: 50,000 files took 2.4 seconds
+/// instead of 0.1.
+pub fn size_and_time(path: &Path) -> Option<(u64, u32)> {
+    let path = wide(long_path(path));
+    let mut about = WIN32_FILE_ATTRIBUTE_DATA::default();
+    // SAFETY: the text ends with 0, and the struct that belongs to this question lives through the call
+    let ok = unsafe { GetFileAttributesExW(path.as_ptr(), GetFileExInfoStandard, (&raw mut about).cast()) };
+    if ok == 0 || about.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return None;
+    }
+    let both = |high: u32, low: u32| (high as u64) << 32 | low as u64;
+    let time = about.ftLastWriteTime;
+    let written = both(time.dwHighDateTime, time.dwLowDateTime) as i64;
+    Some((both(about.nFileSizeHigh, about.nFileSizeLow), seconds(written)))
 }
 
 /// What Windows says about the drive or share with this root, which ends with a backslash.

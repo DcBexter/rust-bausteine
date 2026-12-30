@@ -1,12 +1,14 @@
 //! Finds files with the same content: first by size, then by their beginning, at last by all of it.
 
+use crate::background;
 use crate::search::Order;
 use crate::sys::{long_path, spinning};
-use crate::tree::{CLOUD, GONE, JUNCTION, LINK, Tree};
+use crate::tree::{CLOUD, GONE, JUNCTION, LINK, Tree, add_name};
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -131,10 +133,25 @@ impl Known {
         self.shown.iter().flatten().chain(&self.unlisted)
     }
 
-    /// Of how many groups no file would be left. Files also go with a folder they lie in.
-    pub fn lost(&self, tree: &Tree, going: &[u32]) -> usize {
-        let going: HashSet<u32> = going.iter().copied().collect();
-        self.all().filter(|g| g.ids.iter().all(|&i| tree.up(i).any(|a| going.contains(&a)))).count()
+    /// Of how many groups no file would be left, and those of which some go and others stay. Files also go with a folder
+    /// they lie in.
+    pub fn touched(&self, tree: &Tree, going: &[u32]) -> (usize, Vec<Group>) {
+        let (mut lost, mut parted) = (0, Vec::new());
+        if self.all().next().is_none() {
+            return (lost, parted);
+        }
+        // Marked from above, as a window waits for this: there are far more files in groups than such that go, and from
+        // each it would be a long way up.
+        let mut goes = vec![false; tree.len()];
+        going.iter().flat_map(|&i| tree.below(i)).for_each(|i| goes[i as usize] = true);
+        for g in self.all() {
+            match g.ids.iter().filter(|&&i| goes[i as usize]).count() {
+                0 => {}
+                n if n == g.ids.len() => lost += 1,
+                _ => parted.push(g.clone()),
+            }
+        }
+        (lost, parted)
     }
 
     /// Takes in what a search found, also when entries went or were read again since it began. Of files it does not name,
@@ -214,8 +231,9 @@ impl Known {
                 groups.reverse();
             }
         } else {
-            groups.iter_mut().for_each(|g| g.ids.sort_unstable_by(|&a, &b| order.compare(tree, a, b)));
-            groups.par_sort_unstable_by(|a, b| order.compare(tree, a.ids[0], b.ids[0]));
+            let compare = order.comparer(tree);
+            groups.par_iter_mut().for_each(|g| g.ids.sort_unstable_by(|&a, &b| compare(a, b)));
+            groups.par_sort_unstable_by(|a, b| compare(a.ids[0], b.ids[0]));
         }
     }
 }
@@ -228,30 +246,59 @@ fn in_order(groups: &mut [Group]) {
 /// Files of a folder that was read again have new numbers. Those that went or are different by now drop out.
 fn follow(tree: &Tree, groups: &mut [Group]) {
     let went = |i: &u32| tree.node(*i).is(GONE);
-    let sizes: HashSet<u64> = groups.iter().filter(|g| g.ids.iter().any(went)).map(|g| g.size).collect();
-    if sizes.is_empty() {
+    let mut all = groups.iter().flat_map(|g| g.ids.iter().copied()).filter(went).peekable();
+    if all.peek().is_none() {
         return;
     }
-    let same_size = tree.files().filter(|&i| sizes.contains(&tree.node(i).size));
-    let now: HashMap<PathBuf, u32> = same_size.map(|i| (tree.path_of(i), i)).collect();
+    let now = tree.successors(all);
     let as_before = |i: u32, new: u32| {
         let (a, b) = (tree.node(i), tree.node(new));
-        (a.size, a.mtime) == (b.size, b.mtime)
+        !b.is_dir() && (a.size, a.mtime) == (b.size, b.mtime)
     };
-    for g in groups {
-        let new =
-            |i| if went(&i) { now.get(&tree.path_of(i)).copied().filter(|&new| as_before(i, new)) } else { Some(i) };
+    for g in groups.iter_mut().filter(|g| g.ids.iter().any(went)) {
+        let new = |i| if went(&i) { now.get(&i).copied().filter(|&new| as_before(i, new)) } else { Some(i) };
         g.ids = g.ids.iter().copied().filter_map(new).collect();
     }
 }
 
-/// Searching in a thread of its own.
+/// Searching in a thread of its own. `rx` is closed without an answer when the search broke off.
 pub struct Job {
     pub p: Arc<Progress>,
     pub rx: mpsc::Receiver<Vec<Group>>,
 }
 
-type File = (u32, PathBuf);
+/// A file to be compared.
+#[derive(Clone, Copy)]
+struct File {
+    id: u32,
+    /// Place in `Paths::folders`.
+    folder: u32,
+    /// Where its name begins in `Paths::names`.
+    name: u32,
+    name_len: u16,
+}
+
+/// Where the files lie, without the tree: a search takes minutes, and as long as it held the tree, everything that is
+/// deleted meanwhile would have to copy it. A whole path for each file took more memory than the tree.
+#[derive(Default)]
+struct Paths {
+    folders: Vec<OsString>,
+    names: Vec<u8>,
+}
+
+impl Paths {
+    fn of(&self, f: File) -> PathBuf {
+        let mut path = self.folders[f.folder as usize].clone();
+        let name = &self.names[f.name as usize..][..f.name_len as usize];
+        // SAFETY: `same_size` put whole names from `Tree::name_bytes` there, which come from `as_encoded_bytes` in this very
+        // program, and `name` and `name_len` say where one of them lies
+        add_name(&mut path, unsafe { OsStr::from_encoded_bytes_unchecked(name) });
+        path.into()
+    }
+}
+
+/// Files of the same size.
+type Alike = (u64, Vec<File>);
 
 /// Looks at files of `at_least` so many bytes, and calls `wake` when it is over. Has threads of its own: a window sorts and
 /// draws with those all share, and would stand still until the search is over.
@@ -262,26 +309,38 @@ pub fn start(tree: Arc<Tree>, at_least: u64, wake: impl Fn() + Send + 'static) -
 
 /// As `start`, but compares only the files in the folder `within` and below it.
 pub fn start_in(tree: Arc<Tree>, within: u32, at_least: u64, wake: impl Fn() + Send + 'static) -> Job {
-    let p = Arc::new(Progress::default());
-    let (tx, rx) = mpsc::channel();
-    let job = Job { p: p.clone(), rx };
-    std::thread::spawn(move || {
-        // a drive with a moving head reads one file after the other
-        let threads = if spinning(&tree.path) { 1 } else { 0 };
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
-        let work = || {
-            let todo = same_size(&tree, within, at_least);
-            // deleting in the meantime would have to copy the tree
-            drop(tree);
-            find(todo, &p)
-        };
-        let _ = tx.send(pool.map_or_else(|_| Vec::new(), |pool| pool.install(work)));
-        wake();
-    });
-    job
+    start_by(rayon::ThreadPoolBuilder::new, tree, within, at_least, wake)
 }
 
-fn same_size(tree: &Tree, within: u32, at_least: u64) -> Vec<(u64, Vec<File>)> {
+fn start_by(
+    pool: fn() -> rayon::ThreadPoolBuilder,
+    tree: Arc<Tree>,
+    within: u32,
+    at_least: u64,
+    wake: impl Fn() + Send + 'static,
+) -> Job {
+    let p = Arc::new(Progress::default());
+    let progress = p.clone();
+    let work = move || {
+        // a drive with a moving head reads one file after the other
+        let threads = if spinning(&tree.path) { 1 } else { 0 };
+        let pool = pool().num_threads(threads).build();
+        let work = || {
+            let (todo, paths) = same_size(&tree, within, at_least);
+            // deleting in the meantime would have to copy the tree
+            drop(tree);
+            find(todo, &paths, &progress)
+        };
+        match pool {
+            Ok(pool) => pool.install(work),
+            // the system gives no more threads: then those that all share have to do it
+            Err(_) => work(),
+        }
+    };
+    Job { p, rx: background::run(work, wake) }
+}
+
+fn same_size(tree: &Tree, within: u32, at_least: u64) -> (Vec<Alike>, Paths) {
     // Further names of the same file take up nothing, a link is not the file it leads to, and what is not all on this
     // computer would have to be downloaded.
     let mut list: Vec<u32> = tree
@@ -297,28 +356,40 @@ fn same_size(tree: &Tree, within: u32, at_least: u64) -> Vec<(u64, Vec<File>)> {
         .collect();
     list.par_sort_unstable_by_key(|&i| (tree.node(i).size, i));
     let same = list.chunk_by(|&a, &b| tree.node(a).size == tree.node(b).size).filter(|g| g.len() > 1);
-    same.map(|g| (tree.node(g[0]).size, g.iter().map(|&i| (i, tree.path_of(i))).collect())).collect()
+    let (mut paths, mut places) = (Paths::default(), HashMap::new());
+    let mut file = |&id: &u32| {
+        let folder = *places.entry(tree.node(id).parent).or_insert_with_key(|&folder| {
+            paths.folders.push(tree.path_of(folder).into());
+            paths.folders.len() as u32 - 1
+        });
+        // all names of a tree have room in 32 bits
+        let (name, bytes) = (paths.names.len() as u32, tree.name_bytes(id));
+        paths.names.extend_from_slice(bytes);
+        File { id, folder, name, name_len: bytes.len() as u16 }
+    };
+    let same = same.map(|g| (tree.node(g[0]).size, g.iter().map(&mut file).collect())).collect();
+    (same, paths)
 }
 
-fn find(todo: Vec<(u64, Vec<File>)>, p: &Progress) -> Vec<Group> {
-    let sum = |v: &[(u64, Vec<File>)], most: u64| {
+fn find(todo: Vec<Alike>, paths: &Paths, p: &Progress) -> Vec<Group> {
+    let sum = |v: &[Alike], most: u64| {
         v.iter().map(|(s, f)| s.min(&most).saturating_mul(f.len() as u64)).fold(0, u64::saturating_add)
     };
     p.total.store(sum(&todo, HEAD), Relaxed);
-    let close = split(todo, HEAD, p);
+    let close = split(todo, paths, HEAD, p);
     let (done, open): (Vec<_>, Vec<_>) = close.into_iter().partition(|g| g.0 <= HEAD);
     p.total.fetch_add(sum(&open, u64::MAX), Relaxed);
-    let all = done.into_iter().chain(split(open, u64::MAX, p));
-    let mut all: Vec<Group> = all.map(|(size, f)| Group { size, ids: f.into_iter().map(|f| f.0).collect() }).collect();
+    let all = done.into_iter().chain(split(open, paths, u64::MAX, p));
+    let mut all: Vec<Group> = all.map(|(size, f)| Group { size, ids: f.into_iter().map(|f| f.id).collect() }).collect();
     in_order(&mut all);
     all
 }
 
 /// Divides each group by the first `most` bytes of its files. Files that cannot be read drop out.
-fn split(todo: Vec<(u64, Vec<File>)>, most: u64, p: &Progress) -> Vec<(u64, Vec<File>)> {
+fn split(todo: Vec<Alike>, paths: &Paths, most: u64, p: &Progress) -> Vec<Alike> {
     todo.into_par_iter()
         .flat_map_iter(|(size, files)| {
-            let sums: Vec<_> = files.par_iter().map(|f| sum_of(&f.1, most, p)).collect();
+            let sums: Vec<_> = files.par_iter().map(|f| sum_of(&paths.of(*f), most, p)).collect();
             let mut by: HashMap<[u8; 32], Vec<File>> = HashMap::new();
             for (f, s) in files.into_iter().zip(sums) {
                 if let Some((s, len)) = s
@@ -398,6 +469,17 @@ mod tests {
         assert!(found[0].ids.iter().all(|&i| t.node(i).parent == b));
     }
 
+    /// The system can refuse more threads, and that does not mean that there are no duplicates.
+    #[test]
+    fn without_threads_of_its_own_it_searches_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        ["a", "b"].iter().for_each(|name| std::fs::write(dir.path().join(name), "gleich").unwrap());
+        let tree = Arc::new(crate::scan::scan(dir.path(), false, &Default::default()).unwrap().tree);
+        let none = || rayon::ThreadPoolBuilder::new().stack_size(usize::MAX / 2);
+        assert!(none().num_threads(1).build().is_err());
+        assert_eq!(start_by(none, tree, 0, 1, || {}).rx.recv().unwrap().len(), 1);
+    }
+
     /// Desktop ─ Noten (a, b), Noten-pdfs ─ Klassik (a, b), and one file twice in Klassik only.
     #[test]
     fn marking_by_folder_leaves_a_copy_elsewhere() {
@@ -443,7 +525,8 @@ mod tests {
         let mut tree = files(&[("a", 1), ("b", 1), ("c", 1), ("d", 1)]);
         let mut known = Known::default();
         let group = |ids: &[u32]| vec![Group { size: 5, ids: ids.into() }];
-        let lost = |k: &Known, tree: &Tree| [&[1][..], &[1, 2], &[1, 2, 3], &[3, 4]].map(|going| k.lost(tree, going));
+        let lost =
+            |k: &Known, tree: &Tree| [&[1][..], &[1, 2], &[1, 2, 3], &[3, 4]].map(|going| k.touched(tree, going).0);
         assert_eq!(lost(&known, &tree), [0; 4]);
         for (found, want) in [
             (group(&[1, 2, 3]), [0, 0, 1, 0]),
@@ -467,7 +550,7 @@ mod tests {
         assert!(tree.replace(0, files(&[("d", 2), ("a", 1)])));
         known.read_again(&tree);
         let [a, d] = ["a", "d"].map(|name| tree.find(&[PathBuf::from("X:/").join(name)])[0].unwrap());
-        assert_eq!([known.lost(&tree, &[a]), known.lost(&tree, &[d])], [1, 0]);
+        assert_eq!([known.touched(&tree, &[a]).0, known.touched(&tree, &[d]).0], [1, 0]);
     }
 
     #[test]
@@ -496,6 +579,29 @@ mod tests {
         }
     }
 
+    /// The groups by the folder of their first file, those in the same one by name.
+    #[test]
+    fn groups_are_sorted_by_folders() {
+        use crate::search::By;
+        let mut b = Builder::new("X:");
+        let c = b.add(0, "c", Kind::Folder, 0);
+        let deep = b.add(c, "a", Kind::Folder, 0);
+        let d = b.add(0, "D", Kind::Folder, 0);
+        let ids = [(d, "x"), (deep, "z"), (c, "y"), (0, "q"), (c, "b"), (d, "a")];
+        let ids = ids.map(|(dir, name)| b.add(dir, name, Kind::File(5), 0));
+        let tree = b.build();
+        let names = |known: &Known| -> Vec<String> {
+            known.shown.iter().flatten().flat_map(|g| g.ids.iter().map(|&i| tree.name(i).into())).collect()
+        };
+        let groups = ids.chunks(2).map(|ids| Group { size: 5, ids: ids.to_vec() }).collect();
+        let mut known = Known { shown: Some(groups), ..Default::default() };
+        for (up, wanted) in [(true, ["q", "y", "b", "a", "z", "x"]), (false, ["a", "b", "x", "z", "y", "q"])] {
+            known.order = Order { by: By::Folder, up };
+            known.sort(&tree);
+            assert_eq!(names(&known), wanted, "{up}");
+        }
+    }
+
     /// Opening them would fetch them.
     #[test]
     fn what_lies_in_a_cloud_is_not_opened() {
@@ -503,7 +609,7 @@ mod tests {
         let ids = ["a", "b", "c", "d"].map(|name| b.add(0, name, Kind::File(100), 0));
         ids[..2].iter().for_each(|&i| b.flag(i, CLOUD));
         let mut t = b.build();
-        let names = |t: &Tree| same_size(t, 0, 1).iter().map(|g| g.1.len()).collect::<Vec<_>>();
+        let names = |t: &Tree| same_size(t, 0, 1).0.iter().map(|g| g.1.len()).collect::<Vec<_>>();
         assert_eq!(names(&t), [4]);
         t.empty(ids[0]);
         t.empty(ids[2]);

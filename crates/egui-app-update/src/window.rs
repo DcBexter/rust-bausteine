@@ -23,7 +23,7 @@ enum Window {
     /// what is new in all versions, or why that is not there
     News(Result<String, String>),
     Message(String, String),
-    /// what is going on; it stays until the answer is there
+    /// what is going on; it stays until the answer is there or the person cancels it
     Busy(String),
 }
 
@@ -44,7 +44,7 @@ pub struct Updater {
     replaced: bool,
     /// what the keyboard reached last, see [`Updater::scroll_to_reached`]
     reached: Option<egui::Id>,
-    /// of the row below the text about the program; in a narrow window it is more than one
+    /// of the row below the text, see [`Updater::above_buttons`]; in a narrow window it is more than one
     buttons_height: f32,
     /// Until then a window that has come up by itself takes no keys: they are still meant for the program.
     deaf_until: f64,
@@ -232,23 +232,21 @@ impl Updater {
     pub fn show(&mut self, ctx: &egui::Context, logo: egui::TextureId, settings: &mut Settings) -> Option<Event> {
         let mut event = self.take_answer(ctx, settings);
         // between the download and the start of the new version there may be no program for a moment
-        if self.job.is_some() && self.progress.is_loaded() && ctx.input(|input| input.viewport().close_requested()) {
+        if self.job.is_some() && self.progress.is_decided() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let Some(window) = self.window.take() else { return event };
-        let (now, esc) = (ctx.time(), egui::Key::Escape);
-        let deaf = now < self.deaf_until;
-        let typed =
-            |event: &mut egui::Event| matches!(event, egui::Event::Key { key, pressed: true, .. } if *key != esc);
-        // until nobody has typed for a second
-        if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
-            self.deaf_until = now + 1.0;
-        }
+        let deaf = self.is_deaf(ctx);
         let mut stay = true;
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
             // not `dialog`: this window can open by itself, and an Enter on its way elsewhere would install the version
             egui_look::modal_keyboard(ui);
+            // egui gives the role of a dialog to the `Ui` around this one, and no name
+            if let Some(dialog) = ui.stack().iter().find(|stack| stack.kind() == Some(egui::UiKind::Modal)) {
+                let title = self.title(&window, settings);
+                ctx.accesskit_node_builder(dialog.unique_id, |node| node.set_label(title));
+            }
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
             let larger = (egui::TextStyle::Body.resolve(ui.style()).size / 13.0).max(1.0);
@@ -264,11 +262,10 @@ impl Updater {
             egui::ScrollArea::both().max_height(height).show(ui, |ui| {
                 // with ids of its own, or a button gets the focus of the one that was in its place in the window before,
                 // and the next Enter installs a version
-                let own = egui::IdSalt::new((std::mem::discriminant(&window), &settings.found));
-                // the heading, the row with the button and the distances need the rest
-                let news_height = height - 130.0 * larger;
-                let heights = (news_height, height - self.buttons_height);
-                stay = ui.push_id(own, |ui| self.content(ui, &window, logo, heights, settings, &mut event)).inner;
+                let failed = matches!(window, Window::News(Err(_)));
+                let own = egui::IdSalt::new((std::mem::discriminant(&window), failed, &settings.found));
+                let content = |ui: &mut egui::Ui| self.content(ui, &window, logo, height, settings, &mut event);
+                stay = ui.push_id(own, content).inner;
                 self.scroll_to_reached(ui);
                 if let Some(id) = self.reached.filter(|_| deaf) {
                     ui.memory_mut(|memory| memory.surrender_focus(id));
@@ -279,12 +276,54 @@ impl Updater {
             // the version started next looks at once: what was found counts from this one
             settings.last = 0;
         }
-        let busy = matches!(window, Window::Busy(_));
+        let close = self.closes(ctx, &window, stay, &response);
         // a button may have opened the next one
-        if self.window.is_none() && (busy || (stay && !response.should_close())) {
+        if self.window.is_none() && !close {
             self.window = Some(window);
         }
         event
+    }
+
+    /// `stay` is the answer of what stands in the window.
+    fn closes(&mut self, ctx: &egui::Context, window: &Window, stay: bool, response: &egui::ModalResponse<()>) -> bool {
+        if !matches!(window, Window::Busy(_)) {
+            return !stay || response.should_close();
+        }
+        // not after a click beside it: that happens too easily
+        let esc = |input: &mut egui::InputState| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        (response.is_top_modal && ctx.input_mut(esc) || !stay) && self.cancel()
+    }
+
+    /// What someone types while the window comes up by itself is not for it, until nobody has typed for a second.
+    fn is_deaf(&mut self, ctx: &egui::Context) -> bool {
+        use egui::{Event, Key};
+        let now = ctx.time();
+        let deaf = now < self.deaf_until;
+        let typed = |event: &mut Event| matches!(event, Event::Key { key, pressed: true, .. } if *key != Key::Escape);
+        if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
+            self.deaf_until = now + 1.0;
+        }
+        deaf
+    }
+
+    /// Leaves the work alone: it ends by itself, and nobody hears its answer. False when it is too late for that.
+    fn cancel(&mut self) -> bool {
+        let cancelled = self.progress.decide();
+        if cancelled {
+            self.job = None;
+        }
+        cancelled
+    }
+
+    /// The heading of the window, by which screen readers name it too.
+    fn title(&self, window: &Window, settings: &Settings) -> String {
+        match window {
+            Window::About => self.program.name.into(),
+            Window::Newer => self.program.text("Version {} is here", &[&settings.found]),
+            Window::Versions(_) => self.program.text("Install another version", &[]),
+            Window::News(_) => self.program.text("What is new?", &[]),
+            Window::Message(title, _) | Window::Busy(title) => title.clone(),
+        }
     }
 
     /// What stands in the window. `false` closes it.
@@ -293,29 +332,31 @@ impl Updater {
         ui: &mut egui::Ui,
         window: &Window,
         logo: egui::TextureId,
-        (news_height, about_height): (f32, f32),
+        height: f32,
         settings: &mut Settings,
         event: &mut Option<Event>,
     ) -> bool {
-        let program = self.program;
+        let (program, title) = (self.program, &self.title(window, settings));
         match window {
-            Window::About => self.about(ui, logo, about_height, settings, event),
-            Window::Newer => self.newer_window(ui, settings, event),
-            Window::News(news) => news_window(&program, ui, news, news_height),
-            Window::Versions(versions) => list(&program, ui, versions, event),
-            Window::Message(title, text) => {
+            Window::About => self.about(ui, logo, height, settings, event),
+            Window::Newer => self.newer_window(ui, title, height, settings, event),
+            Window::News(news) => self.news_window(ui, title, height, news),
+            Window::Versions(versions) => self.list(ui, title, height, versions, event),
+            Window::Message(_, text) => {
                 ui.heading(title);
                 ui.label(text);
                 ui.add_space(step::S);
                 !main_button(ui, &program.text("OK", &[])) && !enter(ui)
             }
-            Window::Busy(title) => {
+            Window::Busy(_) => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui.spinner().accessible_name(title);
                     ui.label(title);
                 });
-                downloading(&program, ui, &self.progress);
-                true
+                self.progress.is_decided() || {
+                    downloading(ui, title, &self.progress);
+                    !button(ui, &program.text("Cancel", &[]))
+                }
             }
         }
     }
@@ -347,31 +388,47 @@ impl Updater {
         event: &mut Option<Event>,
     ) -> bool {
         let program = self.program;
+        let text = |this: &mut Self, ui: &mut egui::Ui, _| this.about_text(ui, logo, settings, event);
+        self.above_buttons(ui, height, text, |this, ui| {
+            let stay = !enter(ui) & !main_button(ui, &program.text("Close", &[]));
+            if button(ui, &program.text("Look for updates", &[])) {
+                this.look(ui.ctx());
+            }
+            if button(ui, &program.text("Another version …", &[])) {
+                this.list_versions(ui.ctx());
+            }
+            if button(ui, &program.text("What is new?", &[])) {
+                this.whats_new(ui.ctx());
+            }
+            stay
+        })
+    }
+
+    /// A text and the row of buttons below it, which stays in sight: in a small window only the text scrolls. `text` also
+    /// gets the place where it should end. `height` is for both.
+    fn above_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        height: f32,
+        text: impl FnOnce(&mut Self, &mut egui::Ui, f32),
+        buttons: impl FnOnce(&mut Self, &mut egui::Ui) -> bool,
+    ) -> bool {
+        let height = height - self.buttons_height;
         if height < 150.0 {
             // too small for the text and the buttons: they scroll together
-            self.about_text(ui, logo, settings, event);
+            let end = ui.cursor().top() + height;
+            text(self, ui, end);
         } else {
-            let area = egui::ScrollArea::vertical().id_salt("about").max_height(height).auto_shrink([false, true]);
+            let area = egui::ScrollArea::both().id_salt("text").max_height(height).auto_shrink([false, true]);
             area.show(ui, |ui| {
-                self.about_text(ui, logo, settings, event);
+                let end = ui.cursor().top() + height;
+                text(self, ui, end);
                 self.scroll_to_reached(ui);
             });
         }
         let above = ui.cursor().top();
         ui.add_space(step::S);
-        let mut stay = !enter(ui);
-        ui.horizontal_wrapped(|ui| {
-            stay &= !main_button(ui, &program.text("Close", &[]));
-            if button(ui, &program.text("Look for updates", &[])) {
-                self.look(ui.ctx());
-            }
-            if button(ui, &program.text("Another version …", &[])) {
-                self.list_versions(ui.ctx());
-            }
-            if button(ui, &program.text("What is new?", &[])) {
-                self.whats_new(ui.ctx());
-            }
-        });
+        let stay = ui.horizontal_wrapped(|ui| buttons(self, ui)).inner;
         let height = ui.cursor().top() - above;
         if (height - self.buttons_height).abs() > 0.5 {
             self.buttons_height = height;
@@ -431,55 +488,103 @@ impl Updater {
         }
     }
 
-    fn newer_window(&mut self, ui: &mut egui::Ui, settings: &Settings, event: &mut Option<Event>) -> bool {
+    fn newer_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        height: f32,
+        settings: &Settings,
+        event: &mut Option<Event>,
+    ) -> bool {
         let program = self.program;
-        ui.heading(program.text("Version {} is here", &[&settings.found]));
-        ui.label(program.text("Installed is version {}.", &[program.version]));
-        ui.label(
-            program
-                .text("The program loads the new version and then starts again by itself. All settings are kept.", &[]),
-        );
-        if !settings.notes.is_empty() {
-            ui.add_space(step::S);
-            // in a small window the buttons below have to stay in sight
-            let height = (ui.ctx().content_rect().height() - 340.0).clamp(80.0, 300.0);
-            notes_box(ui, &settings.notes, height);
-        }
-        ui.add_space(step::S);
-        let mut stay = true;
-        ui.horizontal(|ui| {
-            if main_button(ui, &program.text("Install now", &[])) {
-                *event = Some(Event::Install(settings.found.clone()));
-                stay = false;
+        let text = |_: &mut Self, ui: &mut egui::Ui, end: f32| {
+            ui.heading(title);
+            ui.label(program.text("Installed is version {}.", &[program.version]));
+            ui.label(program.text(
+                "The program loads the new version and then starts again by itself. All settings are kept.",
+                &[],
+            ));
+            if !settings.notes.is_empty() {
+                ui.add_space(step::S);
+                notes_box(ui, &settings.notes, end, 300.0);
             }
-            stay &= !button(ui, &program.text("Later", &[]));
+        };
+        self.above_buttons(ui, height, text, |this, ui| {
+            let install = main_button(ui, &program.text("Install now", &[]));
+            if install {
+                *event = Some(Event::Install(settings.found.clone()));
+            }
+            let later = button(ui, &program.text("Later", &[]));
             // the release had no text, or an older version of the program found it without loading that
             if settings.notes.is_empty() && button(ui, &program.text("What is new?", &[])) {
-                self.whats_new(ui.ctx());
+                this.whats_new(ui.ctx());
             }
-        });
-        stay
+            !install && !later
+        })
+    }
+
+    fn news_window(&mut self, ui: &mut egui::Ui, title: &str, height: f32, news: &Result<String, String>) -> bool {
+        let program = self.program;
+        let text = |_: &mut Self, ui: &mut egui::Ui, end: f32| {
+            ui.heading(title);
+            ui.add_space(step::S);
+            match news {
+                Ok(notes) => notes_box(ui, notes, end, f32::INFINITY),
+                Err(error) => _ = ui.label(error),
+            }
+        };
+        self.above_buttons(ui, height, text, |_, ui| {
+            let stay = !enter(ui) & !main_button(ui, &program.text("Close", &[]));
+            link_to_all(&program, ui);
+            stay
+        })
+    }
+
+    /// All versions, to go back to an older one.
+    fn list(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        height: f32,
+        versions: &[Release],
+        event: &mut Option<Event>,
+    ) -> bool {
+        let program = self.program;
+        let mut stay = true;
+        let text = |_: &mut Self, ui: &mut egui::Ui, end: f32| {
+            ui.heading(title);
+            if versions.is_empty() {
+                ui.label(program.text("No version has been published yet.", &[]));
+                return link_to_all(&program, ui);
+            }
+            ui.label(program.text(
+                "If a new version causes trouble, an earlier one can be installed here. All settings are kept.",
+                &[],
+            ));
+            ui.add_space(step::S);
+            // as wide as the window, or the bar lies on the buttons
+            let area = egui::ScrollArea::vertical().id_salt("versions").auto_shrink([false, true]);
+            area.max_height((end - ui.cursor().top()).clamp(80.0, 320.0)).show(ui, |ui| {
+                if let Some(version) = version_grid(&program, ui, versions) {
+                    *event = Some(Event::Install(version));
+                    stay = false;
+                }
+            });
+        };
+        let cancel = |_: &mut Self, ui: &mut egui::Ui| main_button(ui, &program.text("Cancel", &[]));
+        let cancelled = self.above_buttons(ui, height, text, cancel);
+        stay && !cancelled
     }
 }
 
-fn news_window(program: &Program, ui: &mut egui::Ui, news: &Result<String, String>, height: f32) -> bool {
-    ui.heading(program.text("What is new?", &[]));
-    ui.add_space(step::S);
-    match news {
-        Ok(notes) => notes_box(ui, notes, height.max(80.0)),
-        Err(error) => _ = ui.label(error),
-    }
-    ui.add_space(step::S);
-    let mut stay = !enter(ui);
-    ui.horizontal_wrapped(|ui| {
-        stay &= !main_button(ui, &program.text("Close", &[]));
-        ui.hyperlink_to(program.text("All versions on GitHub", &[]), format!("{}/releases", program.repo));
-    });
-    stay
+fn link_to_all(program: &Program, ui: &mut egui::Ui) {
+    ui.hyperlink_to(program.text("All versions on GitHub", &[]), format!("{}/releases", program.repo));
 }
 
-/// The text of releases, with the mouse or the page keys to its end.
-fn notes_box(ui: &mut egui::Ui, notes: &str, height: f32) {
+/// The text of releases, with the mouse or the page keys to its end. The box goes down to `end`, but is no higher than
+/// `most`.
+fn notes_box(ui: &mut egui::Ui, notes: &str, end: f32, most: f32) {
+    let height = (end - ui.cursor().top() - 2.0 * step::M).min(most).max(80.0);
     egui::Frame::new().fill(egui_look::pal(ui).back).corner_radius(6).inner_margin(step::M).show(ui, |ui| {
         let area = egui::ScrollArea::vertical().id_salt("news").max_height(height).auto_shrink([false, true]);
         area.show(ui, |ui| {
@@ -494,56 +599,40 @@ fn notes_box(ui: &mut egui::Ui, notes: &str, height: f32) {
     });
 }
 
-/// How far the download is. After it there is no way back until the new version runs.
-fn downloading(program: &Program, ui: &mut egui::Ui, progress: &Progress) {
+/// How far the download of `title` is.
+fn downloading(ui: &mut egui::Ui, title: &str, progress: &Progress) {
     let (loaded, size) = (progress.loaded.load(Relaxed), progress.size.load(Relaxed));
-    if size > 0 && !progress.is_loaded() {
+    if size > 0 {
         let text = format!("{} / {} MB", loaded >> 20, size >> 20);
-        let bar = ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(text)).rect;
+        let bar = ui.add(egui::ProgressBar::new(loaded as f32 / size as f32).text(&text)).accessible_name(title);
+        bar.ctx.accesskit_node_builder(bar.id, |node| node.set_value(text));
         // what is still missing has the colour of the window
         let border = ui.visuals().widgets.inactive.bg_stroke;
-        ui.painter().rect_stroke(bar, bar.height() / 2.0, border, egui::StrokeKind::Inside);
-        if button(ui, &program.text("Cancel", &[])) {
-            progress.stop.store(true, Relaxed);
-        }
+        ui.painter().rect_stroke(bar.rect, bar.rect.height() / 2.0, border, egui::StrokeKind::Inside);
     }
 }
 
-/// All versions, to go back to an older one.
-fn list(program: &Program, ui: &mut egui::Ui, versions: &[Release], event: &mut Option<Event>) -> bool {
-    let mut stay = true;
-    ui.heading(program.text("Install another version", &[]));
-    ui.label(
-        program
-            .text("If a new version causes trouble, an earlier one can be installed here. All settings are kept.", &[]),
-    );
-    ui.add_space(step::S);
-    // as wide as the window, or the bar lies on the buttons
-    let area = egui::ScrollArea::vertical().id_salt("versions").max_height(320.0).auto_shrink([false, true]);
-    area.show(ui, |ui| {
-        egui::Grid::new("versions").num_columns(3).striped(true).spacing([step::XL, step::S]).show(ui, |ui| {
-            for release in versions {
-                ui.strong(&release.version);
-                ui.label(&release.date);
-                if release.version == program.version {
-                    ui.label(program.text("is installed", &[]));
-                } else {
-                    let text = program.text("Install", &[]);
-                    let install = egui_look::button(ui, &text);
-                    // read aloud, all these buttons would sound the same
-                    let name = format!("{text}: {}", release.version);
-                    install.ctx.accesskit_node_builder(install.id, |node| node.set_label(name));
-                    if install.clicked() {
-                        *event = Some(Event::Install(release.version.clone()));
-                        stay = false;
-                    }
+/// The version whose button was clicked.
+fn version_grid(program: &Program, ui: &mut egui::Ui, versions: &[Release]) -> Option<String> {
+    let mut chosen = None;
+    egui::Grid::new("versions").num_columns(3).striped(true).spacing([step::XL, step::S]).show(ui, |ui| {
+        for release in versions {
+            ui.strong(&release.version);
+            ui.label(&release.date);
+            if release.version == program.version {
+                ui.label(program.text("is installed", &[]));
+            } else {
+                let text = program.text("Install", &[]);
+                // read aloud, all these buttons would sound the same
+                let install = egui_look::button(ui, &text).accessible_name(format!("{text}: {}", release.version));
+                if install.clicked() {
+                    chosen = Some(release.version.clone());
                 }
-                ui.end_row();
             }
-        });
+            ui.end_row();
+        }
     });
-    ui.add_space(step::S);
-    stay && !main_button(ui, &program.text("Cancel", &[]))
+    chosen
 }
 
 /// Shows the text of a release.
@@ -601,6 +690,7 @@ fn button(ui: &mut egui::Ui, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::Role;
 
     #[test]
     fn distances_and_colours_are_shared() {
@@ -664,7 +754,8 @@ mod tests {
             |notes: &str| Settings { last: 5, found: "1.2.0".into(), notes: notes.into(), ..Default::default() };
         let mut with_news = rig(Updater::open_newer, found("## Neu in 1.2.0\n- **Schneller:** viel"));
         assert_eq!(with_news.state().updater.as_ref().unwrap().newer(&found("")), Some("1.2.0"));
-        for text in ["Version 1.2.0 ist da", "Neu in 1.2.0", "Schneller: viel"] {
+        with_news.get_by_role_and_label(Role::Dialog, "Version 1.2.0 ist da");
+        for text in ["Neu in 1.2.0", "Schneller: viel"] {
             with_news.get_by_label(text);
         }
         assert!(with_news.query_by_label("Was ist neu?").is_none());
@@ -690,7 +781,7 @@ mod tests {
             // large, and the row below it is in sight without scrolling
             assert!(rig.get_by_label("Neu in 1.59.0").rect().top() < 200.0);
             let below = rig.get_by_label("Alle Versionen auf GitHub").rect().bottom();
-            assert!(below > size[1] * 0.8 && below < size[1] - 40.0, "{density:?}: {below}");
+            assert!(below > size[1] * 0.8 && below < size[1] - 39.0, "{density:?}: {below}");
             for _ in 0..40 {
                 rig.key_press(egui::Key::PageDown);
                 rig.run_steps(20);
@@ -814,6 +905,80 @@ mod tests {
             click(&mut rig, "Schließen");
             assert!(!is_open(&rig));
         }
+    }
+
+    /// In a small window only what is above them scrolls.
+    #[test]
+    fn the_buttons_of_every_window_stay_in_sight() {
+        let versions = || {
+            let release = |minor| Release { version: format!("1.{minor}.0"), date: "02.01.2027".into() };
+            Window::Versions((0..40).map(release).collect())
+        };
+        let notes =
+            "## Neu in 1.2.0\n- **Schneller:** Große Ordner erscheinen sofort, auch auf Netzlaufwerken.\n".repeat(9);
+        let news = || Window::News(Ok(notes.clone()));
+        type Case<'a> = (&'a dyn Fn() -> Window, &'a str, &'a [&'a str]);
+        let windows: [Case; 5] = [
+            (&|| Window::Newer, &notes, &["Jetzt installieren", "Später"]),
+            (&|| Window::Newer, "", &["Jetzt installieren", "Später", "Was ist neu?"]),
+            (&versions, "", &["Abbrechen"]),
+            (&|| Window::Versions(Vec::new()), "", &["Abbrechen"]),
+            (&news, "", &["Schließen", "Alle Versionen auf GitHub"]),
+        ];
+        for (density, size) in [
+            (Density::Normal, [400.0, 360.0]),
+            (Density::Compact, [400.0, 360.0]),
+            (Density::Normal, [640.0, 360.0]),
+            (Density::Large, [800.0, 480.0]),
+        ] {
+            for (window, notes, labels) in windows {
+                let settings = Settings { found: "1.2.0".into(), notes: notes.into(), ..Default::default() };
+                let mut rig = rig(|updater| updater.window = Some(window()), settings);
+                egui_look::set_up(&rig.ctx, density);
+                rig.set_size(size.into());
+                rig.run_steps(5);
+                for label in labels {
+                    let place = rig.get_by_label(label).rect();
+                    let inside = place.right() < size[0] - 39.0 && place.bottom() < size[1] - 39.0;
+                    assert!(inside, "{density:?} {size:?}, {label}: {place:?}");
+                }
+            }
+        }
+    }
+
+    /// For screen readers.
+    #[test]
+    fn every_window_has_a_name() {
+        let names = [
+            "My Tool",
+            "Version 1.2.0 ist da",
+            "Andere Version installieren",
+            "Was ist neu?",
+            "Was ist neu?",
+            "x",
+            "x",
+        ];
+        for (window, name) in WINDOWS.into_iter().zip(names) {
+            let settings = Settings { found: "1.2.0".into(), ..Default::default() };
+            let mut rig = rig(|updater| updater.window = Some(window()), settings);
+            rig.state().updater.as_ref().unwrap().progress.size.store(9 << 20, Relaxed);
+            rig.run_steps(2);
+            rig.get_by_role_and_label(Role::Dialog, name);
+            if matches!(window(), Window::Busy(_)) {
+                let signs: Vec<_> = rig.get_all_by_role_and_label(Role::ProgressIndicator, name).collect();
+                assert_eq!(signs.len(), 2, "the sign that something happens, and how far it is");
+                assert!(signs.iter().any(|sign| sign.value().as_deref() == Some("0 / 9 MB")));
+            }
+        }
+    }
+
+    #[test]
+    fn no_versions_are_explained() {
+        let mut rig = rig(|updater| updater.window = Some(Window::Versions(Vec::new())), Settings::default());
+        rig.get_by_label("Es ist noch keine Version veröffentlicht.");
+        rig.get_by_label("Alle Versionen auf GitHub");
+        click(&mut rig, "Abbrechen");
+        assert!(!is_open(&rig));
     }
 
     #[test]
@@ -962,7 +1127,7 @@ mod tests {
             rig(open, Settings::default())
         };
         let found = answer(Answer::Looked(Ok(Some(("1.2.0".into(), "- x".into())))));
-        found.get_by_label("Version 1.2.0 ist da");
+        found.get_by_role_and_label(Role::Dialog, "Version 1.2.0 ist da");
         let Settings { last, found: version, notes, .. } = &found.state().settings;
         assert!(*last > 0 && version == "1.2.0" && notes == "- x" && found.state().events == [Event::Save]);
         answer(Answer::Looked(Ok(None))).get_by_label("Version 1.1.0 ist die neueste.");
@@ -1092,7 +1257,7 @@ mod tests {
         let new = || Some(("1.2.0".into(), "- x".into()));
         // in front of a window of the program Enter may still be on its way there: it installs nothing
         let mut first = start(new(), "", false);
-        first.get_by_label("Version 1.2.0 ist da");
+        first.get_by_role_and_label(Role::Dialog, "Version 1.2.0 ist da");
         first.key_press(egui::Key::Enter);
         first.run_steps(2);
         assert_eq!(first.state().events, [Event::Save]);
@@ -1106,7 +1271,7 @@ mod tests {
         let mut reads = start(new(), "1.1.5", true);
         assert!(reads.query_by_label("Version 1.2.0 ist da").is_none());
         click(&mut reads, "Schließen");
-        reads.get_by_label("Version 1.2.0 ist da");
+        reads.get_by_role_and_label(Role::Dialog, "Version 1.2.0 ist da");
     }
 
     /// What someone types while the window comes up by itself is not for the window, however long the text is.
@@ -1193,28 +1358,52 @@ mod tests {
         assert_eq!(rig.state().events, [install()]);
     }
 
+    /// GitHub may be silent for a while, and the program waits behind the window.
     #[test]
-    fn nothing_closes_the_window_while_it_works() {
-        let (tx, rx) = channel();
-        let open = |updater: &mut Updater| {
-            updater.window = Some(Window::Busy("…".into()));
-            updater.job = Some(rx);
-            updater.open_about();
+    fn work_can_be_cancelled_until_the_program_is_replaced() {
+        let start = || {
+            let (tx, rx) = channel();
+            let open = |updater: &mut Updater| {
+                updater.window = Some(Window::Busy("…".into()));
+                updater.job = Some(rx);
+                updater.open_about();
+            };
+            let rig = rig(open, Settings::default());
+            assert!(matches!(rig.state().updater.as_ref().unwrap().window, Some(Window::Busy(_))));
+            (tx, rig)
         };
-        let mut rig = rig(open, Settings::default());
+        for by_key in [true, false] {
+            let (tx, mut rig) = start();
+            if by_key {
+                rig.key_press(egui::Key::Escape);
+                rig.run_steps(2);
+            } else {
+                click(&mut rig, "Abbrechen");
+            }
+            assert!(!is_open(&rig));
+            // the work hears of it, and what it still finds changes nothing
+            assert!(!rig.state().updater.as_ref().unwrap().progress.decide());
+            let _ = tx.send(Answer::Looked(Ok(Some(("1.2.0".into(), "- x".into())))));
+            rig.run_steps(2);
+            assert!(!is_open(&rig) && rig.state().events.is_empty());
+            rig.state_mut().updater.as_mut().unwrap().open_about();
+            rig.run_steps(2);
+            rig.get_by_label("Version 1.1.0");
+        }
+        // a click beside the window is too easily done
+        let (_tx, mut rig) = start();
+        rig.event(egui::Event::PointerMoved([5.0, 5.0].into()));
+        for pressed in [true, false] {
+            let (pos, modifiers) = ([5.0, 5.0].into(), egui::Modifiers::NONE);
+            rig.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers });
+            rig.run_steps(2);
+        }
+        assert!(is_open(&rig));
+        // from here on there may be no program for a moment
+        assert!(rig.state().updater.as_ref().unwrap().progress.decide());
         rig.key_press(egui::Key::Escape);
         rig.run_steps(2);
-        assert!(matches!(rig.state().updater.as_ref().unwrap().window, Some(Window::Busy(_))));
-        // only a download can be cancelled
-        assert!(rig.query_by_label("Abbrechen").is_none());
-        let progress = rig.state().updater.as_ref().unwrap().progress.clone();
-        progress.size.store(9 << 20, Relaxed);
-        rig.run_steps(3);
-        click(&mut rig, "Abbrechen");
-        assert!(progress.stop.load(Relaxed) && is_open(&rig));
-        tx.send(Answer::Installed(Err(String::new()))).unwrap();
-        rig.run_steps(1);
-        assert!(!is_open(&rig) && !rig.state().updater.as_ref().unwrap().replaced());
+        assert!(is_open(&rig) && rig.query_by_label("Abbrechen").is_none());
     }
 
     #[test]

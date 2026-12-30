@@ -6,7 +6,7 @@ use egui_look::Density;
 use space::tree::{Builder, Kind};
 use space::{Left, Mark, Outcome};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The program around the view: only counts what it is asked for.
 struct Program {
@@ -189,10 +189,47 @@ fn a_session() {
     rig.get_by_label_contains("Alle bis auf die neueste").click();
     rig.run_steps(3);
     assert_eq!(rig.state().view.sel.sum.0, 1);
+    // only once the copy that stays was looked at, the program hears of it
+    key(&mut rig, Modifiers::SHIFT, Key::Delete);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.get_by_role_and_label(Role::Button, "Endgültig löschen").click();
+    until(&mut rig, |v| v.session.going().count() == 1);
+    assert!(matches!(&rig.state().asked[2..], [Action::Delete { paths, .. }] if paths.len() == 1));
+    rig.state_mut().view.session.deleted(Vec::new());
+    until(&mut rig, |v| !v.session.is_busy());
     rig.get_by_label("Neu einlesen (F5)").click();
     rig.run_steps(1);
     until(&mut rig, |v| !v.session.is_busy());
     assert!(rig.state().view.sel.ids.is_empty() && rig.state().view.session.groups().is_none());
+}
+
+/// Another tab is in front, or the window is minimized: nobody shows the view for a while after the yes. By then the copy
+/// that was to stay is gone, so the other one must not go.
+#[test]
+fn a_yes_does_not_wait_for_the_view_to_be_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = space::scan::tidy(dir.path().to_str().unwrap());
+    ["a", "b"].iter().for_each(|name| std::fs::write(dir.join(name), vec![7; 9_000]).unwrap());
+    let path = dir.clone();
+    let mut rig = rig(vec2(1280.0, 800.0), Arc::new(nothing_stays), |view| view.go_to(&path));
+    until(&mut rig, |v| v.session.tree().is_some());
+    rig.state_mut().view.session.find_dups(1);
+    until(&mut rig, |v| v.session.groups().is_some_and(|g| g.len() == 1));
+    let session = &mut rig.state_mut().view.session;
+    let one = session.groups().unwrap()[0].ids[0];
+    let other = if session.tree().unwrap().name(one) == "a" { "b" } else { "a" };
+    session.ask(vec![one], Way::ForGood);
+    until(&mut rig, |v| v.session.question().is_some());
+    assert_eq!(rig.state_mut().view.session.answer(true), None);
+    // it is looked at within a moment, and what was seen of it counts for a second. When a busy computer is later than that,
+    // the copy is gone already
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::remove_file(dir.join(other)).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    until(&mut rig, |v| !v.session.is_busy());
+    assert!(!rig.state().asked.iter().any(|a| matches!(a, Action::Delete { .. })), "{:?}", rig.state().asked);
+    let said = rig.state().view.message.as_ref().unwrap();
+    assert!(said.lines[1].contains("fehlt"), "{:?}", said.lines);
 }
 
 /// `X:` ─ Ordner ─ eins.bin 40 GB; zwei.bin, the same; gesperrt; Verweis ─ a junction
@@ -252,10 +289,10 @@ fn duplicates_are_looked_for_in_the_chosen_folder() {
         rig.state().view.dups_in
     };
     rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
-    shows(&mut rig, Tab::Folders, "Ordner anklicken, um nur darin");
+    shows(&mut rig, Tab::Folders, "Duplikate nur hier? Ordner anklicken");
     shows(&mut rig, Tab::Dups, "Alles durchsuchen");
     assert_eq!(pick(&mut rig, Tab::Folders, 1, Modifiers::NONE), 1);
-    shows(&mut rig, Tab::Folders, "sucht jetzt nur in „Ordner“");
+    shows(&mut rig, Tab::Folders, "Duplikate nur in „Ordner“");
     // neither a file of another list nor a look at it changes the folder
     assert_eq!(pick(&mut rig, Tab::Dups, 3, Modifiers::NONE), 1);
     shows(&mut rig, Tab::Dups, "Nur „Ordner“ durchsuchen");
@@ -298,6 +335,146 @@ fn duplicates_are_sorted_by_column() {
     rig.state_mut().view.session.invent_dups(found());
     rig.run_steps(3);
     assert_eq!(order(&rig), [4, 5, 1, 2, 3]);
+}
+
+/// Clicks on the head of a column and says which way it is sorted then.
+fn sort_by(rig: &mut Rig, col: &str) -> egui::accesskit::SortDirection {
+    rig.get_by_role_and_label(Role::ColumnHeader, col).click();
+    rig.run_steps(3);
+    until(rig, |v| v.tab != Tab::Files || v.files.rx.is_none() && !v.files.stale);
+    let sorted: Vec<_> = rig
+        .get_all_by_role(Role::ColumnHeader)
+        .filter_map(|n| Some((n.accesskit_node().label()?, n.accesskit_node().data().sort_direction()?)))
+        .collect();
+    // the types beside the list have a head of their own
+    sorted.into_iter().find(|s| s.0 == col).unwrap_or_else(|| panic!("no arrow at {col}")).1
+}
+
+/// `X:` ─ Beta ─ c.txt 25; alpha ─ (tief ─ a.bin 10), b.txt 20; d.log 5
+fn folders() -> Tree {
+    let mut b = Builder::new("X:");
+    let beta = b.add(0, "Beta", Kind::Folder, 0);
+    let alpha = b.add(0, "alpha", Kind::Folder, 0);
+    let deep = b.add(alpha, "tief", Kind::Folder, 0);
+    for (dir, name, size) in [(beta, "c.txt", 25), (alpha, "b.txt", 20), (deep, "a.bin", 10), (0, "d.log", 5)] {
+        b.add(dir, name, Kind::File(size), 0);
+    }
+    b.build()
+}
+
+#[test]
+fn every_column_can_be_sorted_by() {
+    use egui::accesskit::SortDirection::{Ascending, Descending};
+    let mut rig = shown(folders(), vec2(1280.0, 800.0));
+    rig.state_mut().view.settings.types = false;
+    rig.run_steps(2);
+    let names = |rig: &Rig, ids: Vec<u32>| {
+        let tree = rig.state().view.session.tree().unwrap().clone();
+        ids.into_iter().map(|i| tree.name(i).into_owned()).collect::<Vec<_>>().join(" ")
+    };
+    let front = |rig: &Rig| names(rig, rig.state().view.in_front());
+    // all there are have a name, a role and an answer to a click
+    for (tab, cols) in [
+        (Tab::Folders, &["Name", "Anteil", "Belegt", "Dateien", "Geändert", "Größe", "Ordner"][..]),
+        (Tab::Files, &["Name", "Ordner", "Belegt", "Geändert", "Größe"]),
+    ] {
+        rig.state_mut().view.tab = tab;
+        rig.run_steps(3);
+        assert_eq!(rig.get_all_by_role(Role::ColumnHeader).count(), cols.len());
+        for col in cols {
+            let first = sort_by(&mut rig, col);
+            assert_ne!(sort_by(&mut rig, col), first, "{tab:?}, {col}");
+        }
+    }
+    // folders as in a path, not by the folder at its end; what was chosen stays so
+    let file = rig.state().view.files.hits.ids[1];
+    rig.state_mut().view.pick(file, Modifiers::NONE);
+    for (direction, wanted) in [(Ascending, "d.log b.txt a.bin c.txt"), (Descending, "c.txt a.bin b.txt d.log")] {
+        assert_eq!((sort_by(&mut rig, "Ordner"), front(&rig)), (direction, wanted.into()));
+        assert_eq!(chosen(&rig), [file]);
+    }
+    let ids = rig.state().view.files.hits.ids.clone();
+    let [c, a, b, d] = ids[..] else { panic!() };
+    rig.state_mut().view.session.invent_dups(alike(9, &[&[b, c], &[a, d]]));
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.run_steps(3);
+    for (direction, wanted) in [(Ascending, "d.log a.bin b.txt c.txt"), (Descending, "c.txt b.txt a.bin d.log")] {
+        assert_eq!((sort_by(&mut rig, "Ordner"), front(&rig)), (direction, wanted.into()));
+    }
+    // what a new search finds as well, until another column is clicked
+    rig.state_mut().view.session.invent_dups(alike(9, &[&[a, b], &[c, d]]));
+    rig.run_steps(3);
+    assert_eq!(front(&rig), "c.txt d.log a.bin b.txt");
+    assert_eq!((sort_by(&mut rig, "Name"), front(&rig)), (Ascending, "a.bin b.txt c.txt d.log".into()));
+
+    rig.state_mut().view.tab = Tab::Folders;
+    rig.state_mut().view.open.extend(0..4);
+    rig.state_mut().view.rows_stale = true;
+    rig.run_steps(3);
+    // the largest share of each folder, whatever takes up more elsewhere
+    assert_eq!(
+        (sort_by(&mut rig, "Anteil"), front(&rig)),
+        (Descending, "X: alpha b.txt tief a.bin Beta c.txt d.log".into())
+    );
+}
+
+#[test]
+fn types_can_be_sorted() {
+    let mut rig = shown(folders(), vec2(1600.0, 800.0));
+    rig.state_mut().view.tab = Tab::Files;
+    rig.run_steps(2);
+    // room for the last column as well
+    rig.state_mut().view.widths.insert("types", vec![0.0, 50.0, 60.0, 50.0]);
+    rig.run_steps(2);
+    let colors = rig.state().view.colors.clone();
+    let types = |rig: &Rig| {
+        let view = &rig.state().view;
+        let tree = view.session.tree().unwrap();
+        view.types.iter().map(|&e| &*tree.exts[e as usize].name).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(types(&rig), ".txt .bin .log");
+    // "Typ" is only there, the others come first in the list on the left
+    let head = |rig: &Rig, col: &str| {
+        let mut all = rig.get_all_by_role_and_label(Role::ColumnHeader, col).map(|n| n.rect().center());
+        let first = all.next().unwrap();
+        all.fold(first, |a, b| if b.x > a.x { b } else { a })
+    };
+    for (col, wanted) in [
+        ("Typ", ".bin .log .txt"),
+        ("Typ", ".txt .log .bin"),
+        ("Belegt", ".txt .bin .log"),
+        ("Belegt", ".log .bin .txt"),
+        ("Dateien", ".txt .bin .log"),
+        ("Anteil", ".txt .bin .log"),
+        ("Anteil", ".log .bin .txt"),
+    ] {
+        let at = head(&rig, col);
+        click(&mut rig, at, egui::PointerButton::Primary);
+        assert_eq!(types(&rig), wanted, "{col}");
+    }
+    assert_eq!(rig.state().view.colors, colors);
+}
+
+/// WCAG 2.4.7 and 1.4.11.
+#[test]
+fn the_head_shows_where_the_keyboard_is() {
+    let mut rig = shown(folders(), vec2(1000.0, 700.0));
+    let accent = egui_look::pal_of(rig.ctx.theme()).accent;
+    let head = rig.get_by_role_and_label(Role::ColumnHeader, "Geändert").rect();
+    let ring = |rig: &Rig| {
+        rig.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                r.rect.contains_rect(head.shrink(1.0)) && r.stroke == egui::Stroke::new(2.0, accent)
+            }
+            _ => false,
+        })
+    };
+    assert!(!ring(&rig));
+    rig.get_by_role_and_label(Role::ColumnHeader, "Geändert").focus();
+    rig.run_steps(2);
+    assert!(ring(&rig));
+    key(&mut rig, Modifiers::NONE, Key::Enter);
+    assert_eq!(rig.state().view.sorted.key, Column::By(By::Time));
 }
 
 /// The rows may be others then. What is no longer in the list is not chosen any more, and the keys go on from there.
@@ -546,6 +723,29 @@ fn types_by_keyboard() {
     until(&mut rig, |v| v.tab == Tab::Files && v.files.hits.found == 1);
 }
 
+/// The lines between the list, the map and the types are stops for the Tab key as well.
+#[test]
+fn the_line_between_two_parts_shows_the_keyboard() {
+    let mut rig = shown(sample(), vec2(1280.0, 800.0));
+    let line = egui::Stroke::new(2.0, egui_look::pal_of(rig.ctx.theme()).accent);
+    let lines: Vec<Rect> = rig.get_all_by_role(Role::Splitter).map(|line| line.rect()).collect();
+    assert_eq!(lines.len(), 2);
+    // egui calls each of them "Resize panel"
+    for name in ["Größe der Kachelkarte", "Breite der Dateitypen"] {
+        rig.get_by_role_and_label(Role::Splitter, name);
+    }
+    for (at, place) in lines.into_iter().enumerate() {
+        let marked = |rig: &Rig| {
+            let on = |shape: &egui::Shape| matches!(shape, egui::Shape::LineSegment { points, stroke } if *stroke == line && points.iter().all(|p| place.expand(1.0).contains(*p)));
+            rig.output().shapes.iter().any(|s| on(&s.shape))
+        };
+        assert!(!marked(&rig));
+        rig.get_all_by_role(Role::Splitter).nth(at).unwrap().focus();
+        rig.run_steps(2);
+        assert!(marked(&rig), "{place:?}");
+    }
+}
+
 /// One file after the other can go without searching for the place again, and the colours stay with their types.
 #[test]
 fn after_deleting_the_keys_go_on_where_they_were() {
@@ -786,7 +986,7 @@ fn rows_after_opening_and_closing() {
     let [file, big, deep, top] = ids.into_iter().flatten().collect::<Vec<_>>()[..] else { panic!() };
     let mut counts = Vec::new();
     for order in [Order::default(), Order { by: space::search::By::Name, up: true }] {
-        (view.order, view.rows_stale) = (order, true);
+        (view.sorted, view.rows_stale) = (order.into(), true);
         view.make_rows();
         for act in
             [Do::Show(file), Do::Toggle(big), Do::Toggle(deep), Do::Toggle(big), Do::Toggle(top), Do::Toggle(top)]
@@ -800,14 +1000,287 @@ fn rows_after_opening_and_closing() {
     assert_eq!(counts, [46, 43, 43, 45, 1, 45, 46, 43, 43, 45, 1, 45]);
 }
 
+/// When the next picture is due.
+fn pause(rig: &Rig) -> Duration {
+    rig.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap()
+}
+
+/// Every sign of something going on has a name, and none asks for more pictures than it needs.
+#[test]
+fn what_goes_on_is_named_and_drawn_calmly() {
+    let calm = |rig: &mut Rig, name: &str| {
+        let listing = rig.state().view.session.is_listing();
+        // another thread may ask for a picture in between
+        let calm = (0..20).any(|_| {
+            rig.run_steps(3);
+            (Duration::from_millis(90)..=Duration::from_millis(110)).contains(&pause(rig))
+        });
+        if listing && !rig.state().view.session.is_listing() {
+            return; // the drives have answered meanwhile
+        }
+        assert!(calm, "{name}: {:?}", pause(rig));
+        let sign = rig.get_by_role(Role::ProgressIndicator);
+        assert!(sign.accesskit_node().label().is_some_and(|l| l.contains(name)), "{name}: {sign:?}");
+    };
+    // the drives still have to answer; nothing is read when the test ends before that
+    let mut rig = rig(vec2(800.0, 500.0), Arc::new(nothing_stays), |view| view.session.load_drives());
+    if rig.state().view.session.drives.is_empty() && rig.state().view.session.is_listing() {
+        calm(&mut rig, "Laufwerke werden gesucht");
+    }
+    let mut rig = shown(small(), vec2(1000.0, 700.0));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    rig.state_mut().view.session.restore = Some(Arc::new(move |paths| {
+        _ = wait.lock().unwrap().recv();
+        vec![Ok(()); paths.len()]
+    }));
+    rig.state_mut().view.session.ask(vec![3], Way::Bin);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.state_mut().view.session.answer(true);
+    calm(&mut rig, "In den Papierkorb: 0 von 1");
+    let gone = Outcome { path: "X:/zwei.bin".into(), left: Left::Nothing, why: None };
+    rig.state_mut().view.session.deleted(vec![gone]);
+    until(&mut rig, |v| !v.session.is_busy());
+    rig.state_mut().view.session.undo();
+    calm(&mut rig, "Wird aus dem Papierkorb zurückgeholt");
+    drop(go);
+}
+
+/// A new line in a name would turn one file of the question into two, and a sign for the direction of writing hides what
+/// kind of file it is.
+#[test]
+fn names_cannot_deceive() {
+    let mut b = Builder::new("X:");
+    let dir = b.add(0, "Ordner\nX:\\fremd", Kind::Folder, 0);
+    for name in ["Rechnung\u{202E}fdp.exe", "a.txt\nX:\\Bilder\\b.\tjpg"] {
+        b.add(dir, name, Kind::File(40 << 30), 0);
+    }
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    // the font for Linux has no sign for that, there it is a box
+    rig.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    rig.state_mut().view.session.invent(Vec::new(), b.build(), Duration::ZERO);
+    rig.state_mut().view.session.read("X:".as_ref());
+    until(&mut rig, |v| !v.session.is_busy());
+    fn texts(shape: &egui::Shape, all: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => all.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, all)),
+            _ => {}
+        }
+    }
+    let check = |rig: &Rig, wanted: &str| {
+        let mut all = Vec::new();
+        rig.output().shapes.iter().for_each(|s| texts(&s.shape, &mut all));
+        all.extend(rig.root().children_recursive().flat_map(|n| {
+            let n = n.accesskit_node();
+            [n.label(), n.value()].into_iter().flatten()
+        }));
+        assert!(all.iter().any(|s| s.contains(wanted)), "{wanted}: {all:?}");
+        // the program itself writes its lines one below the other only between names
+        let bad =
+            |s: &&String| s.contains(['\u{202E}', '\t']) || s.contains("\nX:\\fremd") || s.contains("\nX:\\Bilder");
+        assert_eq!(all.iter().find(bad), None);
+    };
+    let (name, line) = ("Rechnung\u{FFFD}fdp.exe", "a.txt\u{FFFD}X:\\Bilder\\b.\u{FFFD}jpg");
+    rig.state_mut().view.open.insert(1);
+    rig.state_mut().view.rows_stale = true;
+    rig.state_mut().view.dups_in = 1;
+    rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
+    for tab in [Tab::Folders, Tab::Files, Tab::Dups] {
+        rig.state_mut().view.tab = tab;
+        until(&mut rig, |v| tab != Tab::Files || v.files.hits.found == 2);
+        rig.state_mut().view.pick(3, Modifiers::NONE);
+        rig.run_steps(2);
+        check(&rig, name);
+        check(&rig, line);
+    }
+    // copied is what the system calls it
+    rig.state_mut().view.copy_path();
+    let copied = |a: &Action| matches!(a, Action::Copy(path) if path.contains("a.txt\nX:"));
+    assert!(rig.state().view.actions.iter().any(copied));
+    rig.state_mut().view.session.ask(vec![2, 3], Way::ForGood);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.run_steps(3);
+    check(&rig, name);
+    check(&rig, line);
+    rig.state_mut().view.session.answer(false);
+    let path = rig.state().view.session.tree().unwrap().path_of(3);
+    let report = space::Report { done: "b.\tjpg ist wieder da.".into(), problems: vec![("Gesperrt.".into(), path)] };
+    rig.state_mut().view.told(report, "Nicht alles");
+    rig.run_steps(3);
+    check(&rig, line);
+    check(&rig, "b.\u{FFFD}jpg ist wieder da.");
+}
+
+/// A yes to duplicates first looks at the copies that stay, which is not deleting yet. When it is ended, that is said.
+#[test]
+fn looking_at_the_copies_is_not_called_deleting() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.path().join(name), [1; 9_000]).unwrap();
+    }
+    let path = space::scan::tidy(dir.path().to_str().unwrap());
+    let mut rig = rig(vec2(1000.0, 700.0), Arc::new(nothing_stays), |view| view.session.read(&path));
+    until(&mut rig, |v| v.session.tree().is_some() && !v.session.is_busy());
+    rig.state_mut().view.settings.dup_least = 1;
+    rig.state_mut().view.todo.push(Do::FindDups(0));
+    until(&mut rig, |v| v.session.groups().is_some_and(|g| g.len() == 1));
+    let first = rig.state().view.session.groups().unwrap()[0].ids[0];
+    // the page is drawn before the answer counts, and once more before the program is told
+    let yes = |rig: &mut Rig| {
+        rig.state_mut().view.session.ask(vec![first], Way::ForGood);
+        until(rig, |v| v.session.question().is_some());
+        rig.state_mut().view.todo.push(Do::Answer(true));
+        rig.step();
+    };
+    yes(&mut rig);
+    rig.state_mut().view.todo.push(Do::StopDelete);
+    rig.run_steps(3);
+    rig.get_by_label_contains("Nichts wurde gelöscht.");
+    assert!(rig.state().asked.is_empty() && !rig.state().view.session.is_busy());
+    yes(&mut rig);
+    rig.step();
+    rig.get_by_label("Kopien werden geprüft …");
+}
+
+/// A thousand files with reasons are no better to read than a hundred, and take their time.
+#[test]
+fn a_long_report_says_how_much_is_left_out() {
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    let problems = (0..50_000).map(|i| (format!("Grund {i}"), format!("X:/{i}").into())).collect();
+    rig.state_mut().view.told(space::Report { done: String::new(), problems }, "Nicht alles");
+    let lines = &rig.state().view.message.as_ref().unwrap().lines;
+    assert_eq!((lines.len(), &*lines[199], &*lines[200]), (201, "Grund 99", "… und weitere: 49.900"));
+}
+
+/// Work on another thread may end without an answer. That is said, and the page goes on.
+#[test]
+fn a_crash_in_the_background_is_no_endless_wait() {
+    let mut rig = shown(sample(), vec2(1000.0, 700.0));
+    let ctx = rig.ctx.clone();
+    rig.state_mut().view.tab = Tab::Files;
+    until(&mut rig, |v| v.files.hits.found == 43);
+    rig.state_mut().view.files.rx = Some(background(&ctx, || panic!("on purpose")));
+    until(&mut rig, |v| v.message.is_some());
+    assert!(rig.state().view.files.rx.is_none());
+    rig.get_by_label_contains("Die Suche ist abgebrochen");
+    key(&mut rig, Modifiers::NONE, Key::Enter);
+    // typed again it works
+    rig.state_mut().view.files.stale = true;
+    until(&mut rig, |v| v.files.hits.found == 43);
+
+    // the picture of another size crashes: it is not tried for ever, and that of this size comes
+    let size = rig.state().view.tiles.shown.size;
+    let other = Shown { size: [9, 9], ..rig.state().view.tiles.shown.clone() };
+    rig.state_mut().view.tiles.rx = Some((background(&ctx, || panic!("on purpose")), other));
+    until(&mut rig, |v| v.tiles.shown.size != size || v.tiles.tex.is_none());
+    until(&mut rig, |v| v.tiles.shown.size == size && v.tiles.tex.is_some());
+
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ctx, seen) = (Context::default(), woken.clone());
+    ctx.set_request_repaint_callback(move |_| seen.store(true, std::sync::atomic::Ordering::Relaxed));
+    assert!(background(&ctx, || -> u8 { panic!("on purpose") }).recv().is_err());
+    let since = Instant::now();
+    while !woken.load(std::sync::atomic::Ordering::Relaxed) {
+        assert!(since.elapsed().as_secs() < 20, "nobody wakes the window");
+    }
+}
+
+/// Esc is the button "Cancel" in sight, and nothing else.
+#[test]
+fn escape_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    // so large that comparing them takes a while. Hardly anything is written, but something: Linux says of empty files that
+    // they take up nothing, and those are not compared. On NTFS they take up their full size.
+    let size = if cfg!(windows) { 512 << 20 } else { 4 << 30 };
+    for name in ["a", "b", "c", "d"] {
+        let mut file = std::fs::File::create(dir.path().join(name)).unwrap();
+        std::io::Write::write_all(&mut file, b"a").unwrap();
+        file.set_len(size).unwrap();
+    }
+    let path = space::scan::tidy(dir.path().to_str().unwrap());
+    let mut rig = rig(vec2(1000.0, 700.0), Arc::new(nothing_stays), |view| view.session.read(&path));
+    // it may have been read by then; then once more
+    let escaped = |rig: &mut Rig| {
+        (0..50).any(|_| {
+            rig.state_mut().view.session.read(&path);
+            rig.step();
+            let reads = rig.state().view.session.reading().is_some();
+            rig.key_press(Key::Escape);
+            rig.step();
+            reads && rig.state().view.session.reading().is_none()
+        })
+    };
+    assert!(escaped(&mut rig));
+    rig.state_mut().view.session.read(&path);
+    until(&mut rig, |v| v.session.tree().is_some() && !v.session.is_busy());
+
+    let compares = |rig: &Rig| rig.state().view.session.comparing().is_some();
+    rig.state_mut().view.settings.dup_least = 1;
+    rig.state_mut().view.todo.push(Do::FindDups(0));
+    rig.run_steps(3);
+    assert!(compares(&rig));
+    // that one was for the search, and that one for a list where nobody sees the comparing
+    rig.get_by_role_and_label(Role::TextInput, "Dateien suchen").focus();
+    rig.run_steps(2);
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert!(compares(&rig) && rig.ctx.memory(|m| m.focused()).is_none());
+    rig.state_mut().view.tab = Tab::Folders;
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert!(compares(&rig));
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.run_steps(2);
+    key(&mut rig, Modifiers::NONE, Key::Escape);
+    assert!(!compares(&rig));
+}
+
+/// WCAG 4.1.3: what has happened is said without looking for it.
+#[test]
+fn results_are_announced() {
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    let said = |rig: &Rig| {
+        let all =
+            rig.get_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == egui::accesskit::Live::Polite);
+        all.filter_map(|n| n.accesskit_node().value()).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&rig), [""; 0]);
+    rig.state_mut().view.note = "Ordner ist wieder da.".into();
+    rig.run_steps(2);
+    assert_eq!(said(&rig), ["Ordner ist wieder da."]);
+    // what is chosen is not news
+    key(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(said(&rig), [""; 0]);
+    rig.state_mut().view.tab = Tab::Files;
+    until(&mut rig, |v| v.files.hits.found == 2);
+    assert_eq!(said(&rig), ["2 Dateien · 80,0 GB"]);
+    rig.state_mut().view.tab = Tab::Dups;
+    rig.state_mut().view.session.invent_dups(Vec::new());
+    rig.run_steps(3);
+    assert_eq!(said(&rig), ["Überall: keine Duplikate gefunden."]);
+    rig.state_mut().view.session.invent_dups(alike(40 << 30, &[&[2, 3]]));
+    rig.run_steps(3);
+    assert_eq!(said(&rig), ["Überall: 1 Datei, 40,0 GB zu viel"]);
+}
+
+/// A computer without drives, or one that does not tell: that is said, and nothing turns for ever.
+#[test]
+fn without_drives_nothing_turns() {
+    let mut rig = rig(vec2(800.0, 500.0), Arc::new(nothing_stays), |view| {
+        view.session.invent(Vec::new(), small(), Duration::ZERO);
+    });
+    rig.get_by_label_contains("Kein Laufwerk gefunden");
+    assert!(rig.query_by_role(Role::ProgressIndicator).is_none());
+    rig.run_steps(30);
+    assert!(pause(&rig) > Duration::from_secs(60), "{:?}", pause(&rig));
+}
+
 /// Nothing moves: nothing is drawn.
 #[test]
 fn at_rest_it_draws_nothing() {
     let mut rig = shown(sample(), vec2(1000.0, 700.0));
     rig.run_steps(30);
     rig.run();
-    let delay = rig.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
-    assert!(delay > Duration::from_secs(60), "{delay:?}");
+    assert!(pause(&rig) > Duration::from_secs(60), "{:?}", pause(&rig));
 }
 
 /// How long a frame takes with 2.4 million entries, every folder open:

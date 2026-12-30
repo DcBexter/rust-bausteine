@@ -33,5 +33,6 @@ grep -qx 'install -qy --no-install-recommends rpm zsh' "$tmp/aufrufe"
 probe 1 0 1
 grep -qx 'install -qy --no-install-recommends rpm zsh' "$tmp/aufrufe"
 probe 99 1 3
+tail -1 "$tmp/ausgabe" | grep -q '^::error::.*rpm zsh'
 if grep -q '^install' "$tmp/aufrufe"; then echo 'installiert trotz gescheitertem update'; exit 1; fi
 echo 'apt.sh in Ordnung'

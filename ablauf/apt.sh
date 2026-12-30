@@ -9,4 +9,5 @@ for versuch in 1 2 3; do
   # falls das Limit mitten im Einrichten kam
   sudo dpkg --configure -a || true
 done
+echo "::error::Diese Pakete ließen sich in 3 Versuchen nicht installieren: $*. Meist hängt nur der Server, dann hilft es, den Lauf zu wiederholen"
 exit 1

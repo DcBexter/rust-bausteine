@@ -20,20 +20,22 @@
 mod pages;
 mod parts;
 mod rows;
+mod sort;
 
 use egui::{Color32, Context, Key, Modifiers, Ui};
 use egui_look::sizes;
+use parts::path_text;
 use serde::{Deserialize, Serialize};
+use sort::{Key as Column, Sorted};
 use space::dups::{Spare, Which};
 use space::map::{self, FREE, Map, Tile};
-use space::search::{self, Hits, Order, Query};
-use space::text::t;
+use space::search::{self, By, Hits, Order, Query};
+use space::text::{count, harmless, t};
 use space::tree::{DIR, GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::mpsc::{self, TryRecvError};
 
 /// More rows than anyone scrolls through; the search finds the others.
 pub(crate) const MOST_ROWS: usize = 100_000;
@@ -86,6 +88,7 @@ pub(crate) enum Do {
     /// Looks for duplicates in this folder.
     FindDups(u32),
     StopDups,
+    StopDelete,
     Mark(Which),
     Undo,
     Open,
@@ -116,8 +119,10 @@ struct Files {
     query: String,
     only: Option<u32>,
     hits: Hits,
-    order: Order,
+    sorted: Sorted,
     focus: bool,
+    /// The keys were for the search in the last picture.
+    typing: bool,
     rx: Option<mpsc::Receiver<Hits>>,
     stale: bool,
 }
@@ -167,7 +172,7 @@ pub struct View {
     open: HashSet<u32>,
     rows: Vec<(u32, u16)>,
     rows_stale: bool,
-    order: Order,
+    sorted: Sorted,
     scroll: bool,
     files: Files,
     /// A line for each group, then its files.
@@ -178,9 +183,11 @@ pub struct View {
     spare: Option<Vec<Spare>>,
     tiles: Tiles,
     only: Option<u32>,
-    /// For each type its colour, and the types in the order of what they take up.
+    /// For each type its colour.
     colors: Vec<[u8; 3]>,
+    /// The types as they stand in their list.
     types: Vec<u32>,
+    types_sorted: Sorted,
     /// The list of types, when its keys are asked for, and the type they are at.
     type_list: Option<egui::Id>,
     type_cur: u32,
@@ -221,12 +228,22 @@ pub(crate) fn color([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Wakes the window when it goes, also when the thread it is on crashes.
+struct Wake(Context);
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
+}
+
 /// Runs `work` on a thread of its own and wakes the window when it is done.
 fn background<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
-    let ((tx, rx), ctx) = (mpsc::channel(), ctx.clone());
+    let ((tx, rx), wake) = (mpsc::channel(), Wake(ctx.clone()));
     std::thread::spawn(move || {
+        // the last one here goes first: whoever is woken finds the end of the channel
+        let (_wake, tx) = (wake, tx);
         let _ = tx.send(work());
-        ctx.request_repaint();
     });
     rx
 }
@@ -248,9 +265,14 @@ fn step_by_keys(ctx: &Context) -> i64 {
     keys.into_iter().map(|(k, by)| by * ctx.input_mut(|i| count(i, k)) as i64).sum()
 }
 
+/// Whether this key was pressed. It counts only once.
+fn hit(ctx: &Context, m: Modifiers, k: Key) -> bool {
+    ctx.input_mut(|i| i.consume_key(m, k))
+}
+
 /// The keys for the menu of what the keys are at.
 fn wants_menu(ctx: &Context) -> bool {
-    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Menu) || i.consume_key(Modifiers::SHIFT, Key::F10))
+    hit(ctx, Modifiers::NONE, Key::Menu) || hit(ctx, Modifiers::SHIFT, Key::F10)
 }
 
 impl View {
@@ -268,7 +290,7 @@ impl View {
             open: HashSet::new(),
             rows: Vec::new(),
             rows_stale: true,
-            order: Order::default(),
+            sorted: Sorted::default(),
             scroll: false,
             files: Files::default(),
             lines: Vec::new(),
@@ -278,6 +300,7 @@ impl View {
             only: None,
             colors: Vec::new(),
             types: Vec::new(),
+            types_sorted: Sorted::default(),
             type_list: None,
             type_cur: NONE,
             type_moved: (false, false),
@@ -310,8 +333,10 @@ impl View {
         self.dialogs(ui.ctx());
         self.act();
         if self.session.is_waiting() {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ui.ctx().request_repaint_after(parts::TICK);
         }
+        // last, as this counts for a moment only
+        self.actions.extend(self.session.go_ahead());
         std::mem::take(&mut self.actions)
     }
 
@@ -405,13 +430,23 @@ impl View {
                 }
             }
         }
-        if let Some(hits) = self.files.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.files.rx = None;
-            // after something was deleted the list may still name what is gone
-            if !self.files.stale {
-                self.files.hits = hits;
-                self.only_seen();
-            }
+        let Some(hits) =
+            self.files.rx.as_ref().map(|rx| rx.try_recv()).filter(|hits| *hits != Err(TryRecvError::Empty))
+        else {
+            return;
+        };
+        self.files.rx = None;
+        if hits.is_err() {
+            let why = t(
+                "Das ist ein Fehler im Programm. Bitte noch einmal suchen.",
+                "This is a fault in the program. Please search again.",
+            );
+            self.tell(t("Die Suche ist abgebrochen", "The search has stopped"), vec![why.into()], true);
+        }
+        // after something was deleted the list may still name what is gone
+        if !self.files.stale {
+            self.files.hits = hits.unwrap_or_default();
+            self.only_seen();
         }
     }
 
@@ -419,7 +454,7 @@ impl View {
     fn begin(&mut self) {
         let Some(tree) = self.session.tree().cloned() else { return };
         self.open = HashSet::from([tree.root]);
-        self.files = Files { order: self.files.order, ..Default::default() };
+        self.files = Files { sorted: self.files.sorted, ..Default::default() };
         self.tiles = Tiles { root: tree.root, tex: self.tiles.tex.take(), ..Default::default() };
         (self.only, self.scroll, self.sel.was_at, self.type_cur) = (None, false, 0, NONE);
         self.dups_in = tree.root;
@@ -462,14 +497,31 @@ impl View {
         for (&e, &c) in self.types.iter().filter(|&&e| e as usize >= known && !ext(e).name.is_empty()).zip(free) {
             self.colors[e as usize] = c;
         }
+        self.sort_types();
         (self.rows_stale, self.files.stale) = (true, true);
         self.make_lines();
     }
 
+    fn sort_types(&mut self) {
+        let Some(tree) = self.session.tree() else { return };
+        let ext = |e: &u32| &tree.exts[*e as usize];
+        let up = self.types_sorted.up;
+        self.types.sort_by(|a, b| {
+            let (x, y) = (ext(a), ext(b));
+            let order = match self.types_sorted.key {
+                Column::By(By::Name) => x.name.cmp(&y.name),
+                Column::By(By::Files) => x.files.cmp(&y.files),
+                _ => x.alloc.cmp(&y.alloc),
+            };
+            (if up { order } else { order.reverse() }).then_with(|| y.files.cmp(&x.files)).then(a.cmp(b))
+        });
+    }
+
     fn make_lines(&mut self) {
         let before = if self.tab == Tab::Dups { self.in_front() } else { Vec::new() };
-        let groups = self.session.groups().unwrap_or_default().iter().enumerate();
-        let lines = groups.flat_map(|(g, x)| std::iter::once(Err(g)).chain(x.ids.iter().map(|&i| Ok(i))));
+        let groups = self.session.groups().unwrap_or_default();
+        let lines =
+            groups.iter().enumerate().flat_map(|(at, g)| [Err(at)].into_iter().chain(g.ids.iter().map(|&i| Ok(i))));
         self.lines = lines.take(MOST_ROWS).collect();
         if self.tab == Tab::Dups {
             let now: HashSet<u32> = self.in_front().into_iter().collect();
@@ -485,10 +537,8 @@ impl View {
         let Some(q) = self.session.question() else { return };
         if q.ids.is_empty() {
             let tree = self.session.tree().cloned();
-            let lines = q
-                .stays
-                .iter()
-                .filter_map(|(id, why)| Some([tree.as_ref()?.path_of(*id).display().to_string(), why.clone()]));
+            let lines =
+                q.stays.iter().filter_map(|(id, why)| Some([path_text(&tree.as_ref()?.path_of(*id)), why.clone()]));
             let lines = lines.take(20).flatten().collect();
             self.session.answer(false);
             return self.tell(t("Bleibt besser stehen", "Better left alone"), lines, false);
@@ -513,13 +563,19 @@ impl View {
     }
 
     fn told(&mut self, report: space::Report, title: &str) {
-        self.note = report.done;
+        self.note = harmless(&report.done);
         if self.session.tree().is_none() && !self.note.is_empty() {
             self.tell(t("Fertig", "Done"), vec![self.note.clone()], false);
         }
         if !report.problems.is_empty() {
-            let lines = report.problems.iter().flat_map(|(why, path)| [path.display().to_string(), why.clone()]);
-            self.tell(title, lines.filter(|l| !l.is_empty()).collect(), true);
+            // nobody reads more
+            const MOST: usize = 100;
+            let lines = report.problems.iter().take(MOST).flat_map(|(why, path)| [path_text(path), why.clone()]);
+            let mut lines: Vec<String> = lines.filter(|l| !l.is_empty()).collect();
+            if let more @ 1.. = report.problems.len().saturating_sub(MOST) {
+                lines.push(format!("… {} {}", t("und weitere:", "and more:"), count(more as u64)));
+            }
+            self.tell(title, lines, true);
         }
     }
 
@@ -536,13 +592,14 @@ impl View {
     fn rows_of(&self, tree: &Tree, id: u32, deep: u16) -> Vec<(u32, u16)> {
         let mut rows = Vec::new();
         let mut stack = vec![(id, deep)];
+        // they come sorted by what they take up
+        let order = Some(self.sorted.order()).filter(|&order| order != Order::default());
         while let Some((id, deep)) = stack.pop() {
             rows.push((id, deep));
             if self.open.contains(&id) {
                 let mut kids = tree.kids(id).to_vec();
-                // they come sorted by what they take up
-                if self.order != Order::default() {
-                    self.order.sort(tree, &mut kids);
+                if let Some(order) = order {
+                    order.sort(tree, &mut kids);
                 }
                 stack.extend(kids.iter().rev().map(|&k| (k, deep.saturating_add(1))));
             }
@@ -571,14 +628,19 @@ impl View {
         if self.tab != Tab::Files || self.files.rx.is_some() || !std::mem::take(&mut self.files.stale) {
             return;
         }
-        let (query, only, order) = (Query::new(&self.files.query), self.files.only, self.files.order);
+        let (query, only, order) = (Query::new(&self.files.query), self.files.only, self.files.sorted.order());
         self.files.rx = Some(background(ctx, move || search::files(&tree, &query, only, order, MOST_ROWS)));
     }
 
     /// The picture of the tiles for so many pixels. It is made on another thread; until then the last one is shown.
     fn make_map(&mut self, ctx: &Context, size: [usize; 2], scale: f32, dark: bool) {
         let Some(tree) = self.session.tree().cloned() else { return };
-        if let Some(mut map) = self.tiles.rx.as_ref().and_then(|(rx, _)| rx.try_recv().ok())
+        let map = self.tiles.rx.as_ref().map(|(rx, _)| rx.try_recv());
+        if matches!(map, Some(Err(TryRecvError::Disconnected))) {
+            // drawing it has crashed: rather none than one that never comes, and not the same again
+            let shown = self.tiles.rx.take().map(|(_, shown)| shown).unwrap_or_default();
+            self.tiles = Tiles { root: self.tiles.root, shown, ..Default::default() };
+        } else if let Some(Ok(mut map)) = map
             && let Some((_, shown)) = self.tiles.rx.take()
             // the tree may have changed meanwhile, and what is gone must not be clicked
             && shown.version == self.version
@@ -717,14 +779,24 @@ impl View {
 
     fn keys(&mut self, ctx: &Context) {
         let dialog = ctx.memory(|m| m.top_modal_layer().is_some());
-        if dialog || self.message.is_some() || self.session.question().is_some() || self.session.tree().is_none() {
+        if dialog || self.message.is_some() || self.session.question().is_some() {
             return;
         }
-        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        if hit(Modifiers::COMMAND, Key::F) {
+        // in a menu or in the search this key is for that
+        if !egui::Popup::is_any_open(ctx)
+            && !self.files.typing
+            && let Some(stop) = self.what_to_stop()
+            && hit(ctx, Modifiers::NONE, Key::Escape)
+        {
+            self.todo.push(stop);
+        }
+        if self.session.tree().is_none() {
+            return;
+        }
+        if hit(ctx, Modifiers::COMMAND, Key::F) {
             self.files.focus = true;
         }
-        if hit(Modifiers::NONE, Key::F5) {
+        if hit(ctx, Modifiers::NONE, Key::F5) {
             self.todo.push(Do::ReadAgain(self.session.tree().map_or(0, |t| t.root)));
         }
         let focused = ctx.memory(|m| m.focused());
@@ -735,26 +807,30 @@ impl View {
             return self.type_keys(ctx);
         }
         // what is typed into a field or meant for a button is not for the list
-        if focused.is_some_and(|id| Some(id) != self.list) {
-            return;
+        if focused.is_none_or(|id| Some(id) == self.list) {
+            self.list_keys(ctx);
         }
-        if hit(Modifiers::SHIFT, Key::Delete) {
+    }
+
+    /// The keys in the list in front.
+    fn list_keys(&mut self, ctx: &Context) {
+        if hit(ctx, Modifiers::SHIFT, Key::Delete) {
             self.todo.push(Do::Delete(Way::ForGood));
-        } else if hit(Modifiers::NONE, Key::Delete) {
+        } else if hit(ctx, Modifiers::NONE, Key::Delete) {
             self.todo.push(Do::Delete(Way::Bin));
         }
-        if hit(Modifiers::COMMAND, Key::Z) {
+        if hit(ctx, Modifiers::COMMAND, Key::Z) {
             self.todo.push(Do::Undo);
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.todo.push(Do::CopyPath);
         }
-        if self.session.offers.properties && hit(Modifiers::ALT, Key::Enter) {
+        if self.session.offers.properties && hit(ctx, Modifiers::ALT, Key::Enter) {
             self.todo.push(Do::Properties);
-        } else if hit(Modifiers::NONE, Key::Enter) {
+        } else if hit(ctx, Modifiers::NONE, Key::Enter) {
             self.enter();
         }
-        if hit(Modifiers::NONE, Key::Backspace) {
+        if hit(ctx, Modifiers::NONE, Key::Backspace) {
             self.todo.push(Do::ZoomOut);
         }
         if wants_menu(ctx) && self.sel.cur != NONE {
@@ -766,6 +842,17 @@ impl View {
         self.move_by_keys(ctx);
     }
 
+    /// What the button "Cancel" in sight would end.
+    fn what_to_stop(&self) -> Option<Do> {
+        if self.session.deleting().is_some() {
+            Some(Do::StopDelete)
+        } else if self.session.reading().is_some() {
+            Some(Do::Stop)
+        } else {
+            self.session.comparing().filter(|_| self.tab == Tab::Dups).map(|_| Do::StopDups)
+        }
+    }
+
     /// The keys in the list of types.
     fn type_keys(&mut self, ctx: &Context) {
         let at = self.types.iter().position(|&e| e == self.type_cur).unwrap_or(0) as i64;
@@ -775,7 +862,7 @@ impl View {
         };
         self.type_cur = cur;
         self.type_moved = (step != 0, wants_menu(ctx));
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+        if hit(ctx, Modifiers::NONE, Key::Space) {
             self.todo.push(Do::Only((self.only != Some(cur)).then_some(cur)));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
@@ -890,6 +977,7 @@ impl View {
                 self.session.find_dups_in(folder, self.settings.dup_least);
             }
             Do::StopDups => self.session.stop_dups(),
+            Do::StopDelete => self.actions.extend(self.session.stop_delete()),
             Do::Mark(which) => self.mark(which),
             Do::Undo => {
                 self.note.clear();
@@ -945,7 +1033,7 @@ impl View {
             return format!("{}\n{}", t("Freier Speicher", "Free space"), bytes(free));
         }
         let n = tree.node(id);
-        let mut s = format!("{}\n{}", tree.path_of(id).display(), bytes(n.alloc));
+        let mut s = format!("{}\n{}", path_text(&tree.path_of(id)), bytes(n.alloc));
         if n.is(DIR) {
             s += &format!(" · {}", files(n.files as u64));
         }

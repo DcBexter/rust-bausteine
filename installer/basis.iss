@@ -1,6 +1,8 @@
 ﻿; Der gemeinsame Teil aller Setups. Beim ersten Mal fragt es, für wen es installiert: nur für das eigene Konto oder für alle, dann mit
-; Administratorrechten nach C:\Program Files. Dazu der Ordner, danach nur noch eine Seite mit „Installieren“.
+; Administratorrechten nach C:\Program Files. Im eigenen Konto fragt es auch nach dem Ordner. Danach kommt nur noch eine Seite mit
+; „Installieren“.
 ; Ohne Fragen: /VERYSILENT /SUPPRESSMSGBOXES mit /CURRENTUSER oder /ALLUSERS, dazu /DIR="…", /LANG=de, /TASKS="desktopicon,…"
+; Mit /DIR geht „für alle“ auch in einen anderen Ordner. Den darf nur ein Administrator ändern können.
 ; Als Update: /UPDATE=1 mit /CURRENTUSER oder /ALLUSERS. So startet es die Update-Funktion (crates/egui-app-update) und wartet, bis es
 ; fertig ist. Es übernimmt die Antworten vom letzten Mal und hält nur an, wenn es eine Option gibt, nach der es noch nie gefragt hat.
 ; Was gerade läuft, wird dabei zu „….alt“ und läuft weiter. Bricht das Setup ab, kommt es zurück.
@@ -48,7 +50,7 @@ AppVersion={#Version}
 AppPublisher=DcBexter
 AppPublisherURL=https://github.com/DcBexter/{#Repo}
 DefaultDirName={autopf}\{#Name}
-; nur beim ersten Mal nach dem Ordner fragen, danach bleibt der gewählte
+; nur beim ersten Mal nach dem Ordner fragen, danach bleibt der gewählte. Bei „für alle“ nie, siehe [Code]
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 ; die Seite mit den Verknüpfungen bekommt den Knopf „Installieren“, siehe [Code]
@@ -91,7 +93,7 @@ Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 [CustomMessages]
 ; ohne Sprache davor: gilt auch für die Sprachen, die ein Programm dazunimmt
 NewTasks=The options in bold are new in this version. Everything else stays the way you chose it.
-de.NewTasks=Die fett gedruckten Optionen sind neu in dieser Version. Alles andere bleibt, wie Sie es gewählt haben.
+de.NewTasks=Die fett gedruckten Optionen sind neu in dieser Version. Alles andere bleibt wie bisher.
 InTheWay=Another window of the program is in the way. Please close all its windows, start it again and try again.
 de.InTheWay=Ein anderes Fenster des Programms ist im Weg. Bitte alle seine Fenster schließen, es neu starten und es noch einmal versuchen.
 #ifdef Pfad
@@ -139,6 +141,14 @@ var
 function IsUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+// Ein Programm für alle gehört nach C:\Program Files. Dort ändert es nur ein Administrator.
+// Wo es schon liegt, bleibt es, und /DIR gilt auch ohne die Seite.
+<event('ShouldSkipPage')>
+function BasisShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = wpSelectDir) and IsAdminInstallMode;
 end;
 
 // Als käme der Klick von der Person. Erst nach dem laufenden Ereignis, und auch, wenn das Fenster nicht vorn ist.

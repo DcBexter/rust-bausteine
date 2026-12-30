@@ -21,12 +21,17 @@ const MB: u64 = 1 << 20;
 const NOW: u32 = 1_797_768_000;
 const DAY: u32 = 86_400;
 
+/// The first under Windows, the second elsewhere.
+fn here(windows: &'static str, elsewhere: &'static str) -> &'static str {
+    if cfg!(windows) { windows } else { elsewhere }
+}
+
 fn top() -> &'static str {
-    if cfg!(windows) { "C:\\" } else { "/" }
+    here("C:\\", "/")
 }
 
 fn home() -> PathBuf {
-    if cfg!(windows) { "C:\\Users\\Alex".into() } else { "/home/alex".into() }
+    here("C:\\Users\\Alex", "/home/alex").into()
 }
 
 /// Puts so many files into a folder, the larger the earlier.
@@ -59,17 +64,16 @@ impl Folders {
 fn invented() -> Tree {
     let mut b = Builder::new(top());
     let mut all = Folders::default();
-    let win = cfg!(windows);
-    let system = if win { "Windows" } else { "usr" };
+    let system = here("Windows", "usr");
     for (name, ending, many, size) in [
-        (if win { "System32" } else { "lib" }, if win { "dll" } else { "so" }, 900, 38 * MB),
-        (if win { "WinSxS" } else { "share" }, if win { "manifest" } else { "mo" }, 700, 22 * MB),
+        (here("System32", "lib"), here("dll", "so"), 900, 38 * MB),
+        (here("WinSxS", "share"), here("manifest", "mo"), 700, 22 * MB),
         ("Fonts", "ttf", 260, 9 * MB),
     ] {
         let f = all.get(&mut b, &format!("{system}/{name}"));
         fill(&mut b, f, "teil", ending, many, size);
     }
-    let programs = if win { "Program Files" } else { "opt" };
+    let programs = here("Program Files", "opt");
     for (name, many, size) in [("Musikbox", 60, 410 * MB), ("Bildwerk", 140, 230 * MB), ("Schachuhr", 12, 90 * MB)] {
         let f = all.get(&mut b, &format!("{programs}/{name}"));
         fill(&mut b, f, "paket", "bin", many, size);
@@ -80,7 +84,7 @@ fn invented() -> Tree {
     let sommer = mine(&mut b, "Videos/Sommer 2026");
     fill(&mut b, sommer, "GX01", "mp4", 34, 3900 * MB);
     fill(&mut b, videos, "Mitschnitt ", "mkv", 9, 2300 * MB);
-    let pictures = if win { "Pictures" } else { "Bilder" };
+    let pictures = here("Pictures", "Bilder");
     let bilder = mine(&mut b, pictures);
     b.flag(bilder, CLOUD);
     for (name, many) in [("2024 Norwegen", 420), ("2025 Garten", 260), ("2026 Hochzeit", 610)] {
@@ -107,15 +111,15 @@ fn invented() -> Tree {
     fill(&mut b, target, "wetter-", "pdb", 60, 180 * MB);
     let src = mine(&mut b, "Projekte/wetterstation/src");
     fill(&mut b, src, "modul", "rs", 24, MB / 20);
-    let cache = mine(&mut b, if win { "AppData/Local/npm-cache" } else { ".cache/npm" });
+    let cache = mine(&mut b, here("AppData/Local/npm-cache", ".cache/npm"));
     fill(&mut b, cache, "content-", "tgz", 800, 12 * MB);
-    let temp = mine(&mut b, if win { "AppData/Local/Temp" } else { ".cache/temp" });
+    let temp = mine(&mut b, here("AppData/Local/Temp", ".cache/temp"));
     fill(&mut b, temp, "tmp", "tmp", 340, 60 * MB);
-    let locked = all.get(&mut b, if win { "System Volume Information" } else { "lost+found" });
+    let locked = all.get(&mut b, here("System Volume Information", "lost+found"));
     b.flag(locked, DENIED | HIDDEN);
-    let link = all.get(&mut b, if win { "Dokumente und Einstellungen" } else { "medien" });
+    let link = all.get(&mut b, here("Dokumente und Einstellungen", "medien"));
     b.flag(link, JUNCTION | HIDDEN);
-    if win {
+    if cfg!(windows) {
         let page = b.add(0, "pagefile.sys", Kind::File(8192 * MB), NOW);
         b.flag(page, HIDDEN);
     }

@@ -15,7 +15,7 @@ $null = New-Item -ItemType Directory -Force target
 # eine hängende Engine antwortet nie, auch nicht mit einem Fehler
 $probe = Start-Process docker info -PassThru -NoNewWindow -RedirectStandardOutput target/docker.log
 $null = $probe.Handle # sonst bleibt ExitCode leer
-if (!$probe.WaitForExit(30000)) { $probe.Kill($true); throw 'Docker antwortet nicht. Docker neu starten hilft meistens.' }
+if (!$probe.WaitForExit(30000)) { $probe.Kill($true); throw 'Docker antwortet nicht. Ein Neustart hilft meistens, beendet aber alle Container, auch die anderer Projekte.' }
 if ($probe.ExitCode) { throw 'Docker läuft nicht.' }
 # 26.10 ist die letzte Community-Ausgabe, die Rust ohne Zusatzmodul kennt (https://community.sonarsource.com/t/190946). Den Port wählt Docker, so stören sich zwei Prüfungen nicht
 # Die Grenze hält Docker am Leben, wenn mehrere Programme zugleich geprüft werden; SonarQube braucht 2 bis 3 GB

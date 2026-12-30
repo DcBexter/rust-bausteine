@@ -1,11 +1,19 @@
 //! Pieces the pages have in common: texts that are cut, bars, tabs, and the list with a head to sort by.
 
+use crate::sort::{Key, Sorted};
 use egui::{
     Align2, Color32, CornerRadius, EventFilter, FontId, Id, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind,
-    TextStyle, Ui, WidgetInfo, accesskit::Role, pos2, vec2,
+    TextStyle, Ui, WidgetInfo,
+    accesskit::{Live, Role},
+    pos2, vec2,
 };
 use egui_look::{bold, icon, pal, sizes, step};
-use space::search::{By, Order};
+use space::text::harmless;
+use space::tree::Tree;
+use std::path::Path;
+
+/// So often something is drawn that moves by itself.
+pub const TICK: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Width of the sign that opens a folder.
 pub const ARROW: f32 = 18.0;
@@ -47,6 +55,16 @@ pub fn cut(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> Response) -> Re
         add(ui)
     };
     ui.scope(one).inner
+}
+
+/// The name of an entry as it may stand on the screen.
+pub fn name_of(tree: &Tree, id: u32) -> String {
+    harmless(&tree.name(id))
+}
+
+/// A path as it may stand on the screen: a new line in a name would make it look like two.
+pub fn path_text(path: &Path) -> String {
+    harmless(&path.display().to_string())
 }
 
 /// One line that ends with "…" when it does not fit.
@@ -104,6 +122,36 @@ pub fn usage_bar(ui: &mut Ui, size: egui::Vec2, part: f32, what: &str) {
     ui.painter().rect_filled(full, round, if part > 0.9 { p.danger } else { p.accent });
 }
 
+/// Turns while something is going on. That of egui asks for a new picture as often as the screen can show one, all the
+/// time. It needs a text beside it as its name.
+pub fn spinner(ui: &mut Ui, size: f32) -> Response {
+    let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
+    response.widget_info(|| WidgetInfo::new(Role::ProgressIndicator));
+    if ui.is_rect_visible(r) {
+        ui.ctx().request_repaint_after(TICK);
+        let start = ui.input(|i| i.time) * std::f64::consts::TAU / 1.2;
+        let at = |i: i32| {
+            let (sin, cos) = (start + f64::from(i) * 0.2).sin_cos();
+            r.center() + (size / 2.0 - 2.0) * vec2(cos as f32, sin as f32)
+        };
+        ui.painter().line((0..24).map(at).collect(), Stroke::new(size / 10.0, pal(ui).accent));
+    }
+    response
+}
+
+/// How far something is. It needs a text beside it as its name.
+pub fn progress_bar(ui: &mut Ui, wide: f32, part: f32) -> Response {
+    ui.add(egui::ProgressBar::new(part).desired_width(wide).desired_height(10.0).fill(pal(ui).accent))
+}
+
+/// A text about what has happened: programs that read the screen aloud say it as soon as it is there.
+pub fn announce(r: &Response, text: &str) {
+    r.ctx.accesskit_node_builder(r.id, |node| {
+        node.set_value(text);
+        node.set_live(Live::Polite);
+    });
+}
+
 pub fn tab_button(ui: &mut Ui, name: &str, on: bool) -> bool {
     let (p, size) = (pal(ui), body(ui));
     let color = if on { p.text } else { p.weak };
@@ -145,19 +193,18 @@ pub fn item(ui: &mut Ui, on: bool, name: &str, key: &str) -> bool {
     clicked
 }
 
-/// Title, width, whether it stands at the right, what it is ordered by, and what it means where the title does not say
+/// Title, width, whether it stands at the right, what it is sorted by, and what it means where the title does not say
 /// it. The first column takes what the others leave.
-pub type Col = (&'static str, f32, bool, Option<By>, &'static str);
+pub(crate) type Col = (&'static str, f32, bool, Key, &'static str);
 
 /// A list with a head to sort by. Only the rows in sight are drawn. The list is one stop for the Tab key; which row
 /// the arrow keys are at is told to programs that read the screen aloud.
-pub struct Table<'a> {
+pub(crate) struct Table<'a> {
     pub name: &'a str,
     pub cols: &'a [Col],
     /// Kept by the caller, as the person can drag them.
     pub widths: &'a mut Vec<f32>,
-    /// `None` when the order is fixed.
-    pub order: Option<Order>,
+    pub sorted: Sorted,
     pub rows: usize,
     /// The row the keys are at.
     pub at: Option<usize>,
@@ -170,14 +217,14 @@ pub struct Table<'a> {
 }
 
 /// What `Table::show` gives back.
-pub struct Shown {
+pub(crate) struct Shown {
     pub list: Id,
     /// After a click on the head.
-    pub order: Option<Order>,
+    pub sorted: Option<Sorted>,
 }
 
 impl Table<'_> {
-    pub fn show(self, ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize, &[Rect], &Response)) -> Shown {
+    pub fn show(mut self, ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize, &[Rect], &Response)) -> Shown {
         let (p, high) = (pal(ui), row_height(ui));
         if self.widths.len() != self.cols.len() {
             *self.widths = self.cols.iter().map(|c| c.1).collect();
@@ -186,58 +233,31 @@ impl Table<'_> {
         let whole = ui.available_width() - 10.0;
         let (shown, first) = fitting(self.widths, whole);
         let left = ui.cursor().left();
-        let widths = self.widths.clone();
+        let mut widths = self.widths[..shown].to_vec();
+        widths[0] = first;
         let cells = |y: egui::Rangef| -> Vec<Rect> {
             let mut x = left;
-            (0..shown)
-                .map(|i| {
-                    let w = if i == 0 { first } else { widths[i] };
-                    x += w;
-                    Rect::from_x_y_ranges(x - w..=x, y)
-                })
-                .collect()
+            let cell = |w: &f32| {
+                x += w;
+                Rect::from_x_y_ranges(x - w..=x, y)
+            };
+            widths.iter().map(cell).collect()
         };
         let (head, _) = ui.allocate_exact_size(vec2(whole, high + 2.0), Sense::hover());
-        let mut order = None;
-        for (i, c) in cells(head.y_range()).into_iter().enumerate() {
-            if head_cell(ui, id.with(("head", i)), c, &self.cols[i], self.order)
-                && let Some(by) = self.cols[i].3
-            {
-                // names from A, numbers from the largest
-                order = Some(Order { by, up: self.order.filter(|o| o.by == by).map_or(by == By::Name, |o| !o.up) });
-            }
-            if i > 0
-                && let Some(by) = edge(ui, id.with(("edge", i)), c)
-            {
-                self.widths[i] = (self.widths[i] - by).clamp(44.0, 700.0);
-            }
-        }
+        let sorted = self.head(ui, id, cells(head.y_range()));
         ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, p.line));
         ui.spacing_mut().item_spacing.y = 0.0;
 
         let rest = ui.available_rect_before_wrap();
         let list = ui.interact(rest, id, Sense::focusable_noninteractive());
         list.widget_info(|| WidgetInfo::labeled(Role::Grid, true, self.name));
-        // while a menu is open the arrows are for that, afterwards for the list again
-        let lent = id.with("lent to a menu");
-        if !egui::Popup::is_any_open(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(lent)).is_some() {
-            list.request_focus();
-        }
-        if list.has_focus() {
-            // the arrows belong to the list instead of leading to the next widget
-            let keep = EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
-            ui.memory_mut(|m| m.set_focus_lock_filter(id, keep));
-            if self.at.is_none() {
-                ui.painter().rect_stroke(rest, 4.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
-            }
-        }
+        self.take_keys(ui, &list);
         let mut area = egui::ScrollArea::vertical().id_salt(self.name).auto_shrink([false, false]);
         let key = id.with("scrolled");
-        if let Some(at) = self.at.filter(|_| self.scroll || self.menu) {
-            let now = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
-            if let Some(y) = scroll_to(at, high, now, ui.available_height()) {
-                area = area.vertical_scroll_offset(y);
-            }
+        let now = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+        let wanted = self.at.filter(|_| self.scroll || self.menu);
+        if let Some(y) = wanted.and_then(|at| scroll_to(at, high, now, ui.available_height())) {
+            area = area.vertical_scroll_offset(y);
         }
         let seen = area.show_rows(ui, high, self.rows, |ui, range| {
             for i in range {
@@ -246,49 +266,95 @@ impl Table<'_> {
                 if self.main && r.clicked() {
                     list.request_focus();
                 }
-                let asked = self.menu && self.at == Some(i);
-                if asked || (self.main && r.secondary_clicked()) {
-                    ui.data_mut(|d| d.insert_temp(lent, true));
-                    ui.memory_mut(|m| m.surrender_focus(id));
-                }
-                if asked {
-                    egui_look::open_context_menu(&r);
-                }
+                let at = self.at == Some(i);
+                self.lend_keys(ui, id, &r, at && self.menu);
                 row(ui, i, &cells(line.y_range()), &r);
-                if self.at == Some(i) {
-                    let row = r.id.accesskit_id();
-                    ui.ctx().accesskit_node_builder(id, |node| node.set_active_descendant(row));
-                    if list.has_focus() {
-                        ui.painter().rect_stroke(line, 4.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
-                    }
+                if at {
+                    show_at(ui, &list, &r);
                 }
             }
         });
         ui.data_mut(|d| d.insert_temp(key, seen.state.clamped_offset().y));
-        Shown { list: id, order }
+        Shown { list: id, sorted }
+    }
+
+    /// The titles, and the lines between them to drag. After a click on a title the new order.
+    fn head(&mut self, ui: &Ui, id: Id, cells: Vec<Rect>) -> Option<Sorted> {
+        let mut sorted = None;
+        for (i, c) in cells.into_iter().enumerate() {
+            if head_cell(ui, id.with(("head", i)), c, &self.cols[i], self.sorted) {
+                sorted = Some(self.sorted.clicked(self.cols[i].3));
+            }
+            if i > 0
+                && let Some(by) = edge(ui, id.with(("edge", i)), c)
+            {
+                self.widths[i] = (self.widths[i] - by).clamp(44.0, 700.0);
+            }
+        }
+        sorted
+    }
+
+    fn take_keys(&self, ui: &Ui, list: &Response) {
+        // while a menu is open the arrows are for that, afterwards for the list again
+        if !egui::Popup::is_any_open(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(lent(list.id))).is_some() {
+            list.request_focus();
+        }
+        if list.has_focus() {
+            // the arrows belong to the list instead of leading to the next widget
+            let keep = EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
+            ui.memory_mut(|m| m.set_focus_lock_filter(list.id, keep));
+            if self.at.is_none() {
+                ui.painter().rect_stroke(list.rect, 4.0, Stroke::new(1.0, pal(ui).accent), StrokeKind::Inside);
+            }
+        }
+    }
+
+    /// To the menu of this row, which opens after a right click or, when `asked` for, by itself.
+    fn lend_keys(&self, ui: &Ui, list: Id, row: &Response, asked: bool) {
+        if asked || self.main && row.secondary_clicked() {
+            ui.data_mut(|d| d.insert_temp(lent(list), true));
+            ui.memory_mut(|m| m.surrender_focus(list));
+        }
+        if asked {
+            egui_look::open_context_menu(row);
+        }
+    }
+}
+
+/// Where it is kept that the list has lent the keys to a menu.
+fn lent(list: Id) -> Id {
+    list.with("lent to a menu")
+}
+
+/// The keys of the list are at this row.
+fn show_at(ui: &Ui, list: &Response, row: &Response) {
+    let id = row.id.accesskit_id();
+    ui.ctx().accesskit_node_builder(list.id, |node| node.set_active_descendant(id));
+    if list.has_focus() {
+        ui.painter().rect_stroke(row.rect, 4.0, Stroke::new(1.0, pal(ui).accent), StrokeKind::Inside);
     }
 }
 
 /// The title of a column with the sign for the order. True when it was clicked.
-fn head_cell(ui: &Ui, id: Id, c: Rect, col: &Col, order: Option<Order>) -> bool {
+fn head_cell(ui: &Ui, id: Id, c: Rect, col: &Col, sorted: Sorted) -> bool {
     let p = pal(ui);
-    let by = col.3.filter(|_| order.is_some());
-    let r = ui.interact(c, id, if by.is_some() { Sense::click() } else { Sense::hover() });
-    if by.is_some() {
-        r.widget_info(|| WidgetInfo::labeled(Role::ColumnHeader, true, col.0));
-        if r.hovered() || r.has_focus() {
-            ui.painter().rect_filled(c, 4.0, p.hover);
-        }
+    let r = ui.interact(c, id, Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::ColumnHeader, true, col.0));
+    if r.hovered() || r.has_focus() {
+        ui.painter().rect_filled(c, 4.0, p.hover);
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(c, 4.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
     }
     let paint = ui.painter().with_clip_rect(c);
     let (mut color, mut end) = (p.weak, step::S);
-    if let Some(o) = order.filter(|o| Some(o.by) == by) {
+    if sorted.key == col.3 {
         (color, end) = (p.text, 22.0);
-        let sign = if o.up { icon::CARET_UP } else { icon::CARET_DOWN };
+        let sign = if sorted.up { icon::CARET_UP } else { icon::CARET_DOWN };
         paint.text(c.right_center() - vec2(9.0, 0.0), Align2::CENTER_CENTER, sign, icons(8.0), p.accent);
         r.ctx.accesskit_node_builder(r.id, |node| {
             use egui::accesskit::SortDirection::{Ascending, Descending};
-            node.set_sort_direction(if o.up { Ascending } else { Descending });
+            node.set_sort_direction(if sorted.up { Ascending } else { Descending });
         });
     }
     let (at, side) = if col.2 {

@@ -46,6 +46,7 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 - **Zeichen:** `view.session.set_marks(…)` hängt an Ordner, was dort zum Beispiel gefahrlos weg kann. Zugeklappte Ordner darüber zeigen die Summe schwach an.
 - **`session.offers`** schaltet dazu, was nicht jedes Programm kann: Eigenschaften und den Neustart mit Adminrechten.
 - **Rückgängig:** Mit `session.restore` (siehe [`space`](../space/README.md)) gibt es einen Knopf und Strg+Z, um das zuletzt in den Papierkorb Gelegte zurückzuholen.
+- **Sortieren** lässt sich jede Liste nach jeder Spalte, mit einem Klick auf den Kopf oder mit Tab und Leertaste.
 - **Duplikate** sucht die Ansicht überall oder nur im gewählten Ordner. Markieren lassen sich alle bis auf die neueste oder die älteste, oder die in einem bestimmten Ordner.
 - **Menüs des Programms:** `view.edit(ui)` und `view.options(ui)` zeichnen dort, was sich mit der Auswahl tun lässt, und die Schalter der Ansicht. `settings` lässt sich mit serde speichern.
 - **Tempo:** Gezeichnet werden nur die sichtbaren Zeilen. Suche und Karte entstehen in eigenen Threads.
@@ -62,6 +63,7 @@ view.session.deleted(vec![Outcome { path, left: Left::Nothing, why: None }]);
 | Strg+C, Strg+F, F5 | Pfad kopieren, suchen, neu einlesen |
 | Rücktaste | auf der Karte eine Ebene höher |
 | Menütaste, Umschalt+F10 | Menü zur Zeile: zum Fund, vergrößern, im Ordnerbaum zeigen, Ordner neu einlesen |
+| Esc | Einlesen, Vergleichen oder Löschen abbrechen |
 | Tab | zur nächsten Liste oder zum nächsten Knopf |
 
 In der Liste der Dateitypen hebt die Leertaste einen Typ auf der Karte hervor, die Eingabetaste listet seine Dateien auf.

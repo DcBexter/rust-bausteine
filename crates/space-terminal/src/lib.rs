@@ -9,6 +9,7 @@
 //! let mut view = space_terminal::View::new(std::sync::Arc::new(stays), || {});
 //! term.draw(|f| view.draw(f, f.area()))?; // and again while `view.is_waiting()`, about 30 times a second
 //! if !view.key(key) { /* the key is for the program */ }
+//! // also after drawing without a key: before duplicates go, another thread looks at the copies that stay
 //! for action in view.actions() { /* do it, then view.session.deleted(outcomes) */ }
 //! # Ok(())
 //! # }
@@ -20,11 +21,11 @@ pub use draw::bar;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use space::scan::Drive;
-use space::search::{self, Order, Query};
-use space::text::t;
+use space::search::{self, By, Order, Query};
+use space::text::{count, t};
 use space::tree::{GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// More rows than anyone scrolls through; the search finds the others.
@@ -55,6 +56,10 @@ pub struct View {
     show: Show,
     query: String,
     typing: bool,
+    /// What the entries of a folder are sorted by, and what the files of all folders. The session keeps that of the
+    /// duplicates.
+    folders_order: Order,
+    files_order: Order,
     rows: Vec<u32>,
     /// How many files fit the search and what they take up.
     found: (usize, u64),
@@ -105,6 +110,8 @@ impl View {
             show: Show::default(),
             query: String::new(),
             typing: false,
+            folders_order: Order::default(),
+            files_order: Order::default(),
             rows: Vec::new(),
             found: (0, 0),
             at: 0,
@@ -119,8 +126,10 @@ impl View {
         }
     }
 
-    /// What the person wants the program to do since the last time.
+    /// What the person wants the program to do since the last time. To be asked after each key and each `draw`: before
+    /// duplicates go the copies are looked at, which counts for a moment only.
     pub fn actions(&mut self) -> Vec<Action> {
+        self.actions.extend(self.session.go_ahead());
         std::mem::take(&mut self.actions)
     }
 
@@ -218,9 +227,15 @@ impl View {
             self.dir = tree.node(self.dir).parent;
         }
         match self.show {
-            Show::Folders => self.rows = tree.kids(self.dir).to_vec(),
+            Show::Folders => {
+                self.rows = tree.kids(self.dir).to_vec();
+                // they come sorted by what they take up
+                if self.folders_order != Order::default() {
+                    self.folders_order.sort(&tree, &mut self.rows);
+                }
+            }
             Show::Files => {
-                let hits = search::files(&tree, &Query::new(&self.query), None, Order::default(), MOST_ROWS);
+                let hits = search::files(&tree, &Query::new(&self.query), None, self.files_order, MOST_ROWS);
                 (self.rows, self.found) = (hits.ids, (hits.found, hits.alloc));
             }
             Show::Dups => {
@@ -230,6 +245,36 @@ impl View {
             }
         }
         self.at = self.at.min(self.rows.len().saturating_sub(1));
+    }
+
+    /// What the list that is shown is sorted by.
+    fn order(&self) -> Order {
+        match self.show {
+            Show::Folders => self.folders_order,
+            Show::Files => self.files_order,
+            Show::Dups => self.session.dup_order(),
+        }
+    }
+
+    /// Sorts by the next column, names from A and everything else from the largest, or the other way round. The same entry
+    /// stays chosen.
+    fn sort(&mut self, turn: bool) {
+        let Order { by, up } = self.order();
+        let next = match by {
+            By::Alloc => By::Name,
+            By::Name => By::Time,
+            By::Time if self.show == Show::Folders => By::Files,
+            _ => By::Alloc,
+        };
+        let order = if turn { Order { by, up: !up } } else { Order { by: next, up: next == By::Name } };
+        let chosen = self.rows.get(self.at).copied();
+        match self.show {
+            Show::Folders => self.folders_order = order,
+            Show::Files => self.files_order = order,
+            Show::Dups => self.session.sort_dups(order),
+        }
+        self.changed();
+        self.at = self.rows.iter().position(|&id| Some(id) == chosen).unwrap_or(0);
     }
 
     /// Shows a folder with one of its entries chosen.
@@ -301,15 +346,8 @@ impl View {
         if k.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
-        if let Some(m) = &mut self.message {
-            let page = self.high.max(3) - 2;
-            match k.code {
-                KeyCode::Up => m.top = m.top.saturating_sub(1),
-                KeyCode::Down => m.top += 1,
-                KeyCode::PageUp => m.top = m.top.saturating_sub(page),
-                KeyCode::PageDown => m.top += page,
-                _ => self.message = None,
-            }
+        if self.message.is_some() {
+            self.key_message(k.code);
             return true;
         }
         self.note.clear();
@@ -334,10 +372,23 @@ impl View {
             return true;
         }
         if self.session.deleting().is_some() && k.code == KeyCode::Esc {
-            self.actions.push(Action::StopDelete);
+            self.actions.extend(self.session.stop_delete());
             return true;
         }
         self.key_list(k)
+    }
+
+    /// Moves what is there to be read, or closes it.
+    fn key_message(&mut self, key: KeyCode) {
+        let Some(m) = &mut self.message else { return };
+        let page = self.high.max(3) - 2;
+        match key {
+            KeyCode::Up => m.top = m.top.saturating_sub(1),
+            KeyCode::Down => m.top += 1,
+            KeyCode::PageUp => m.top = m.top.saturating_sub(page),
+            KeyCode::PageDown => m.top += page,
+            _ => self.message = None,
+        }
     }
 
     fn key_list(&mut self, k: KeyEvent) -> bool {
@@ -376,6 +427,8 @@ impl View {
                 let mark = self.rows.get(self.at).and_then(|&id| self.session.mark(id));
                 self.actions.extend(mark.map(|m| Action::Mark(m.id)));
             }
+            KeyCode::Char('t') if tree => self.sort(false),
+            KeyCode::Char('T') if tree => self.sort(true),
             KeyCode::Char('r') | KeyCode::F(5) => self.read_again(),
             KeyCode::Char('?') if !self.own_help => {
                 let lines = keys().into_iter().map(|(key, what)| (Kind::Plain, format!("{key:<11}{what}")));
@@ -476,20 +529,34 @@ pub fn entry_name(tree: &Tree, id: u32) -> (String, String) {
     (s, signs.into_iter().filter(|sign| n.is(sign.0)).map(|sign| sign.1).collect())
 }
 
+/// Nobody reads more lines, and all of them are made ready for each picture.
+const MOST_LINES: usize = 1000;
+
 /// Each reason once, with the paths it is about.
 fn reasons<'a>(all: impl Iterator<Item = (&'a str, PathBuf)>) -> Vec<(Kind, String)> {
+    let mut places = HashMap::new();
     let mut by: Vec<(&str, Vec<PathBuf>)> = Vec::new();
+    let mut left = 0;
     for (why, path) in all {
-        match by.iter_mut().find(|b| b.0 == why) {
-            Some(b) => b.1.push(path),
-            None => by.push((why, vec![path])),
+        let at = *places.entry(why).or_insert(by.len());
+        if at == by.len() {
+            by.push((why, Vec::new()));
         }
+        by[at].1.push(path);
+        left += 1;
     }
     let lines = by.into_iter().flat_map(|(why, paths)| {
         let why = Some((Kind::Why, why.to_string())).filter(|w| !w.1.is_empty());
         why.into_iter().chain(paths.into_iter().map(|p| (Kind::Path, p.display().to_string())))
     });
-    lines.collect()
+    let mut lines: Vec<_> = lines.take(MOST_LINES).collect();
+    // one without its paths says nothing
+    lines.pop_if(|line| line.0 == Kind::Why);
+    left -= lines.iter().filter(|line| line.0 == Kind::Path).count();
+    if left > 0 {
+        lines.push((Kind::Plain, format!("… {} {}", t("und weitere:", "and more:"), count(left as u64))));
+    }
+    lines
 }
 
 /// All keys of the view and what they do, for a program with a page of its own for them, see [`View::own_help`].
@@ -504,8 +571,8 @@ pub fn keys() -> [(&'static str, &'static str); 15] {
         ("a", t("alle bis auf die neueste markieren", "mark all but the newest")),
         (t("Entf, d", "Del, d"), t("in den Papierkorb", "to the recycle bin")),
         (t("⇧Entf, D", "⇧Del, D"), t("endgültig löschen", "delete for good")),
-        ("o", t("öffnen", "open")),
-        ("e", t("im Ordner zeigen", "show in its folder")),
+        ("t, T", t("nach der nächsten Spalte sortieren, umkehren", "sort by the next column, turn round")),
+        ("o, e", t("öffnen, im Ordner zeigen", "open, show in its folder")),
         ("c", t("Pfad kopieren", "copy the path")),
         ("m", t("zum Fund des Programms", "to what the program found")),
         ("r, F5", t("neu einlesen", "read again")),

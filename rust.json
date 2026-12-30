@@ -3,7 +3,7 @@
   "description": "Für alle Rust-Programme: \"extends\": [\"github>DcBexter/rust-bausteine:rust\"]",
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests", "schedule:monthly", ":semanticCommits"],
   "timezone": "Europe/Berlin",
-  "dependencyDashboard": false,
+  "dependencyDashboard": { "enabled": false },
   "prConcurrentLimit": 2,
   "rebaseWhen": "conflicted",
   "automergeType": "pr",

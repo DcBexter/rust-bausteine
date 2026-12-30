@@ -314,22 +314,28 @@ impl Tree {
     pub fn path_of(&self, id: u32) -> PathBuf {
         let mut path = OsString::from(&self.path);
         for p in self.above(id).into_iter().chain([id]).skip(1) {
-            if !path.as_encoded_bytes().ends_with(MAIN_SEPARATOR_STR.as_bytes()) {
-                path.push(MAIN_SEPARATOR_STR);
-            }
-            path.push(self.os_name(p));
+            add_name(&mut path, self.os_name(p));
         }
         path.into()
     }
 
+    /// What is in a folder by its names, and where nothing else is called that also by those in small letters.
+    fn by_name(&self, dir: u32) -> HashMap<Cow<'_, [u8]>, u32> {
+        let kids = self.kids(dir);
+        let mut list: HashMap<_, _> = kids.iter().map(|&k| (Cow::Borrowed(self.name_bytes(k)), k)).collect();
+        if cfg!(windows) {
+            for &k in kids {
+                list.entry(Cow::Owned(fold(self.name_bytes(k)))).or_insert(k);
+            }
+        }
+        list
+    }
+
     /// The entries with these paths, `None` for those that are not (or no longer) in the tree. Windows does not tell
-    /// large and small letters apart, so neither does this there.
+    /// large and small letters apart, so neither does this there, unless there is a name that is the same altogether.
     pub fn find(&self, paths: &[PathBuf]) -> Vec<Option<u32>> {
         // each folder on the way is only searched once, however many paths lead through it
         let mut names: HashMap<u32, HashMap<Cow<'_, [u8]>, u32>> = HashMap::new();
-        let fold = |name: &[u8]| {
-            if cfg!(windows) { String::from_utf8_lossy(name).to_lowercase().into_bytes() } else { name.to_vec() }
-        };
         let start = Path::new(&self.path);
         let mut one = |path: &PathBuf| {
             let mut rest = path.components();
@@ -342,13 +348,44 @@ impl Tree {
             // `X:` is written without, but the paths in it are not
             let mut rest = rest.filter(|part| *part != Component::RootDir);
             rest.try_fold(self.root, |dir, part| {
-                let list = names.entry(dir).or_insert_with(|| {
-                    self.kids(dir).iter().map(|&k| (Cow::Owned(fold(self.name_bytes(k))), k)).collect()
-                });
-                list.get(&*fold(part.as_os_str().as_encoded_bytes())).copied()
+                let list = names.entry(dir).or_insert_with(|| self.by_name(dir));
+                let name = part.as_os_str().as_encoded_bytes();
+                list.get(name).or_else(|| list.get(&*fold(name))).copied()
             })
         };
         paths.iter().map(&mut one).collect()
+    }
+
+    /// What stands now for those of these entries that went when their folder was read again: what has the same names on
+    /// the way from there. Nothing for what is not there any more.
+    pub(crate) fn successors(&self, ids: impl Iterator<Item = u32>) -> HashMap<u32, u32> {
+        let mut names: HashMap<u32, HashMap<&[u8], u32>> = HashMap::new();
+        // what stands for the folders on the way, which many files have in common
+        let mut folders: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut went = Vec::new();
+        let mut one = |id: u32| {
+            let known = |i: &u32| !self.node(*i).is(GONE) || folders.contains_key(i);
+            let from = self.up(id).find(|i| {
+                known(i) || {
+                    went.push(*i);
+                    false
+                }
+            })?;
+            let mut now = folders.get(&from).copied().unwrap_or(Some(from));
+            for i in went.drain(..).rev() {
+                now = now.and_then(|dir| {
+                    let list = names
+                        .entry(dir)
+                        .or_insert_with(|| self.kids(dir).iter().map(|&k| (self.name_bytes(k), k)).collect());
+                    list.get(self.name_bytes(i)).copied()
+                });
+                if self.node(i).is_dir() {
+                    folders.insert(i, now);
+                }
+            }
+            Some((id, now?))
+        };
+        ids.filter_map(&mut one).collect()
     }
 
     /// An entry and all below it.
@@ -579,6 +616,14 @@ impl Tree {
     }
 }
 
+/// As `PathBuf::push`, but `X:` with `a` is `X:\a`, and a name never means another place.
+pub(crate) fn add_name(path: &mut OsString, name: &OsStr) {
+    if !path.as_encoded_bytes().ends_with(MAIN_SEPARATOR_STR.as_bytes()) {
+        path.push(MAIN_SEPARATOR_STR);
+    }
+    path.push(name);
+}
+
 /// The endings in this piece, and for each node which of them it has.
 fn endings_of<'a>(chunk: &[Node], names: &'a [u8]) -> (Vec<&'a [u8]>, Vec<u32>) {
     let mut known: HashMap<&[u8], u32> = HashMap::new();
@@ -617,6 +662,11 @@ fn drop_node(n: &mut Node, exts: &mut [Ext]) {
         (e.size, e.alloc, e.files) = (e.size.saturating_sub(n.size), e.alloc.saturating_sub(n.alloc), e.files - 1);
     }
     n.flags |= GONE;
+}
+
+/// A name for where the system does not tell large and small letters apart.
+fn fold(name: &[u8]) -> Vec<u8> {
+    if cfg!(windows) { String::from_utf8_lossy(name).to_lowercase().into_bytes() } else { name.to_vec() }
 }
 
 /// The ending of a file name with its dot. `.gitignore` has none.
@@ -802,6 +852,16 @@ pub(crate) mod tests {
         assert_eq!((txt.alloc, txt.files), (15, 2));
         assert_eq!(t.files().count(), 3);
         assert_eq!((ending(b".gitignore"), ending(b"a."), ending(b"a.b.c")), (&b""[..], &b""[..], &b".c"[..]));
+    }
+
+    /// Windows can be told to keep them apart in a folder, as Linux does everywhere.
+    #[test]
+    fn names_that_differ_only_in_large_letters() {
+        let mut b = Builder::new(TOP);
+        let [large, small, only] = ["Akte", "akte", "Nur"].map(|name| b.add(0, name, Kind::File(1), 0));
+        let t = b.build();
+        let found = t.find(&["Akte", "akte", "Nur", "nur"].map(on_top));
+        assert_eq!(found, [Some(large), Some(small), Some(only), cfg!(windows).then_some(only)]);
     }
 
     #[test]

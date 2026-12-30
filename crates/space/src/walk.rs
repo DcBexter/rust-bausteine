@@ -63,13 +63,7 @@ impl Local<'_> {
                 self.folders.push((e.number(), at));
             }
         } else {
-            (n.size, n.alloc) = (e.bytes, e.on_disk);
-            // Tiny files lie within the file table of NTFS and take up nothing of their own. Everything else is made of
-            // whole sectors.
-            // ponytail: one of 505 to 512 bytes looks like a sector
-            if n.alloc < 4096 && !n.alloc.is_multiple_of(512) {
-                n.alloc = 0;
-            }
+            (n.size, n.alloc) = (e.bytes, taken_up(e.on_disk));
             self.new.0 += 1;
             self.new.2 = self.new.2.saturating_add(n.alloc);
             if let Some(file) = e.file() {
@@ -79,6 +73,12 @@ impl Local<'_> {
         self.part.add(e.name, n);
         go
     }
+}
+
+/// Tiny files lie within the file table of NTFS and take up nothing of their own. Everything else is made of whole sectors.
+fn taken_up(on_disk: u64) -> u64 {
+    // ponytail: one of 505 to 512 bytes looks like a sector
+    if on_disk < 4096 && !on_disk.is_multiple_of(512) { 0 } else { on_disk }
 }
 
 /// Snapshots show the same files again.
