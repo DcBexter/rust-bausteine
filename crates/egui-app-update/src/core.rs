@@ -321,8 +321,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         let data = load(program, setup, progress)?;
         // an earlier version to go back to can have one that asks everything again
         if can_update(&data) {
-            progress.no_way_back()?;
-            install_by_setup(program, &exe, for_all, &data)?;
+            install_by_setup(program, &exe, for_all, &data, progress)?;
             if program.terminal {
                 clean_up_beside(program, &exe);
             }
@@ -337,8 +336,7 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
     let main = main.ok_or_else(|| program.text("Version {} has no file for this system.", &[version]))?;
     let data = load(program, main, progress)?;
     if let Some(Special { install, .. }) = special {
-        progress.no_way_back()?;
-        return install(data);
+        return install_specially(install, data, progress);
     }
     let (mut swapped, mut _alone) = (Vec::new(), None);
     if kind == Kind::Own {
@@ -346,18 +344,25 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         _alone = Some(alone(&exe).map_err(|error| not_replaced(program, &exe, &error))?);
         bring_companions_back(program, &exe)?;
         let files = new_files(program, &exe, version, &release, &data, progress)?;
-        progress.no_way_back()?;
-        replace_all(&files).map_err(|error| not_replaced(program, &exe, &error))?;
+        replace_all(program, &exe, &files, progress)?;
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
-        progress.no_way_back()?;
-        install_package(program, kind, &data).map_err(|error| no_package(program, &exe, &error))?;
+        install_package(program, &exe, kind, &data, progress)?;
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
     if program.terminal {
         clean_up_beside(program, &exe);
     }
     Ok(())
+}
+
+fn install_specially(
+    install: fn(Vec<u8>) -> Result<(), String>,
+    data: Vec<u8>,
+    progress: &Progress,
+) -> Result<(), String> {
+    progress.no_way_back()?;
+    install(data)
 }
 
 /// The same for a package. Without the password nothing has happened, and whoever gave none knows why.
@@ -469,7 +474,14 @@ fn installed_folders(root: windows_sys::Win32::System::Registry::HKEY) -> Vec<St
 
 /// Lets the setup install the version and starts it. The setup asks nothing it has asked before, see `/UPDATE=1` in
 /// `installer/basis.iss`. Meanwhile this program goes on as "….alt".
-fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -> Result<(), String> {
+fn install_by_setup(
+    program: &Program,
+    exe: &Path,
+    for_all: bool,
+    data: &[u8],
+    progress: &Progress,
+) -> Result<(), String> {
+    progress.no_way_back()?;
     let folder = exe.parent().unwrap_or(exe);
     let failed = |error: io::Error| not_replaced(program, exe, &error);
     // where all share the program, only the setup may write; it is never there twice
@@ -662,7 +674,12 @@ fn bring_companions_back(program: &Program, exe: &Path) -> Result<(), String> {
 }
 
 /// A package belongs to the system: its package manager installs it once the person gave the password.
-fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()> {
+fn install_package(program: &Program, exe: &Path, kind: Kind, data: &[u8], progress: &Progress) -> Result<(), String> {
+    progress.no_way_back()?;
+    run_package_manager(program, kind, data).map_err(|error| no_package(program, exe, &error))
+}
+
+fn run_package_manager(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()> {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join(kind.file_name(program));
     std::fs::write(&file, data)?;
@@ -791,8 +808,13 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn replace_all(program: &Program, exe: &Path, files: &[(PathBuf, Vec<u8>)], progress: &Progress) -> Result<(), String> {
+    progress.no_way_back()?;
+    all_or_none(files).map_err(|error| not_replaced(program, exe, &error))
+}
+
 /// Either all files are new afterwards or none is.
-fn replace_all(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
+fn all_or_none(files: &[(PathBuf, Vec<u8>)]) -> io::Result<()> {
     for (index, (path, data)) in files.iter().enumerate() {
         replace(path, data).inspect_err(|_| {
             for (done, _) in &files[..index] {
@@ -1256,7 +1278,7 @@ mod tests {
         let for_all = var("SETUP_FOR_ALL") == "1";
         assert_eq!(installed(&exe), Some(for_all));
         assert!(can_update(&data));
-        let result = install_by_setup(&PROGRAM, &exe, for_all, &data);
+        let result = install_by_setup(&PROGRAM, &exe, for_all, &data, &Progress::default());
         assert_eq!(result.is_ok(), var("SETUP_WORKS") == "1", "{result:?}");
     }
 
@@ -1285,6 +1307,38 @@ mod tests {
         let progress = Progress::default();
         assert!(progress.decide());
         assert_eq!(progress.no_way_back(), Err(String::new()));
+    }
+
+    /// Every way to install asks once more, right before it changes something.
+    #[test]
+    fn what_was_cancelled_changes_nothing() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("my-tool");
+        std::fs::write(&exe, "old").unwrap();
+        // still there if the setup was never asked to begin
+        let old = with_ending(&exe, ".alt");
+        std::fs::write(&old, "older").unwrap();
+        let count = |_| {
+            CALLS.fetch_add(1, Relaxed);
+            Ok(())
+        };
+        let cancelled = || {
+            let progress = Progress::default();
+            assert!(progress.decide());
+            progress
+        };
+        let nothing = Err(String::new());
+        assert_eq!(install_by_setup(&PROGRAM, &exe, false, NEW, &cancelled()), nothing);
+        assert_eq!(replace_all(&PROGRAM, &exe, &[(exe.clone(), NEW.to_vec())], &cancelled()), nothing);
+        assert_eq!(install_package(&PROGRAM, &exe, Kind::Deb { small: false }, NEW, &cancelled()), nothing);
+        assert_eq!(install_specially(count, NEW.to_vec(), &cancelled()), nothing);
+        assert_eq!((std::fs::read(&exe).unwrap(), std::fs::read(&old).unwrap()), (b"old".to_vec(), b"older".to_vec()));
+        assert_eq!(CALLS.load(Relaxed), 0);
+        // and what was not goes on
+        assert_eq!(replace_all(&PROGRAM, &exe, &[(exe.clone(), NEW.to_vec())], &Progress::default()), Ok(()));
+        assert_eq!(install_specially(count, NEW.to_vec(), &Progress::default()), Ok(()));
+        assert_eq!((std::fs::read(&exe).unwrap(), CALLS.load(Relaxed)), (NEW.to_vec(), 1));
     }
 
     #[test]
@@ -1458,7 +1512,7 @@ mod tests {
             beside.chain([exe.clone()]).map(|path| (path, NEW.to_vec())).collect::<Vec<_>>()
         };
         scanner::SWAP.set(Some([20, u32::MAX]));
-        let error = replace_all(&files()).unwrap_err();
+        let error = all_or_none(&files()).unwrap_err();
         assert!(exe.exists() && !other.exists());
         for text in [not_replaced(&PROGRAM, &exe, &error), bring_companions_back(&PROGRAM, &exe).unwrap_err()] {
             assert!(text.contains("Bitte das Programm neu herunterladen."), "{text}");
@@ -1470,7 +1524,7 @@ mod tests {
         // also when the version chosen has no such file
         bring_companions_back(&PROGRAM, &exe).unwrap();
         assert_eq!(std::fs::read(&other).unwrap(), b"old");
-        replace_all(&files()).unwrap();
+        all_or_none(&files()).unwrap();
         assert_eq!([&exe, &other].map(|path| std::fs::read(path).unwrap()), [NEW, NEW]);
         clean_up();
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
@@ -1522,7 +1576,7 @@ mod tests {
         let now = || [&exe, &other].map(|path| std::fs::read(path).unwrap());
         assert_eq!(companions_beside(&PROGRAM, &exe)[0].0, other);
         let both = [(other.clone(), NEW.to_vec()), (exe.clone(), NEW.to_vec())];
-        replace_all(&both).unwrap();
+        all_or_none(&both).unwrap();
         assert_eq!(now(), [NEW, NEW]);
         // the new one is no program: both are the old ones again
         let paths = both.map(|file| file.0);
@@ -1531,7 +1585,7 @@ mod tests {
         assert_eq!(now(), [b"old", b"old"]);
         // the second one cannot be replaced
         let gone = folder.path().join("gone/my-tool");
-        assert!(replace_all(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
+        assert!(all_or_none(&[(other.clone(), NEW.to_vec()), (gone, NEW.to_vec())]).is_err());
         assert_eq!(now(), [b"old", b"old"]);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     }
