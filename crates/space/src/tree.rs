@@ -359,6 +359,24 @@ impl Tree {
         paths.iter().map(&mut one).collect()
     }
 
+    /// What stands now for those of these entries that went when their folder was read again: what has the same names on
+    /// the way from there. Nothing for what is not there any more.
+    pub(crate) fn successors(&self, ids: impl Iterator<Item = u32>) -> HashMap<u32, u32> {
+        let mut names: HashMap<u32, HashMap<&[u8], u32>> = HashMap::new();
+        let mut one = |id: u32| {
+            let went: Vec<u32> = self.up(id).take_while(|&i| self.node(i).is(GONE)).collect();
+            let from = self.node(*went.last()?).parent;
+            let now = went.iter().rev().try_fold(from, |dir, &i| {
+                let list = names
+                    .entry(dir)
+                    .or_insert_with(|| self.kids(dir).iter().map(|&k| (self.name_bytes(k), k)).collect());
+                list.get(self.name_bytes(i)).copied()
+            });
+            Some((id, now?))
+        };
+        ids.filter_map(&mut one).collect()
+    }
+
     /// An entry and all below it.
     pub fn below(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
         let mut stack = vec![id];

@@ -245,19 +245,13 @@ fn in_order(groups: &mut [Group]) {
 /// Files of a folder that was read again have new numbers. Those that went or are different by now drop out.
 fn follow(tree: &Tree, groups: &mut [Group]) {
     let went = |i: &u32| tree.node(*i).is(GONE);
-    let sizes: HashSet<u64> = groups.iter().filter(|g| g.ids.iter().any(went)).map(|g| g.size).collect();
-    if sizes.is_empty() {
-        return;
-    }
-    let same_size = tree.files().filter(|&i| sizes.contains(&tree.node(i).size));
-    let now: HashMap<PathBuf, u32> = same_size.map(|i| (tree.path_of(i), i)).collect();
+    let now = tree.successors(groups.iter().flat_map(|g| g.ids.iter().copied()).filter(went));
     let as_before = |i: u32, new: u32| {
         let (a, b) = (tree.node(i), tree.node(new));
-        (a.size, a.mtime) == (b.size, b.mtime)
+        !b.is_dir() && (a.size, a.mtime) == (b.size, b.mtime)
     };
-    for g in groups {
-        let new =
-            |i| if went(&i) { now.get(&tree.path_of(i)).copied().filter(|&new| as_before(i, new)) } else { Some(i) };
+    for g in groups.iter_mut().filter(|g| g.ids.iter().any(went)) {
+        let new = |i| if went(&i) { now.get(&i).copied().filter(|&new| as_before(i, new)) } else { Some(i) };
         g.ids = g.ids.iter().copied().filter_map(new).collect();
     }
 }
