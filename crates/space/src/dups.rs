@@ -138,6 +138,22 @@ impl Known {
         self.all().filter(|g| g.ids.iter().all(|&i| tree.up(i).any(|a| going.contains(&a)))).count()
     }
 
+    /// The groups of which some files go and others stay: the entries of `going` they go with, and what stays.
+    pub fn parted(&self, tree: &Tree, going: &[u32]) -> Vec<(Vec<u32>, Vec<u32>)> {
+        let going: HashSet<u32> = going.iter().copied().collect();
+        let part = |g: &Group| {
+            let (mut go, mut stay) = (Vec::new(), Vec::new());
+            for &i in &g.ids {
+                match tree.up(i).find(|a| going.contains(a)) {
+                    Some(with) => go.push(with),
+                    None => stay.push(i),
+                }
+            }
+            (go, stay)
+        };
+        self.all().map(part).filter(|(go, stay)| !go.is_empty() && !stay.is_empty()).collect()
+    }
+
     /// Takes in what a search found, also when entries went or were read again since it began. Of files it does not name,
     /// as they are smaller than it was told to look for or could not be read, it says nothing: what was known stays.
     pub fn found(&mut self, tree: &Tree, mut new: Vec<Group>) {
