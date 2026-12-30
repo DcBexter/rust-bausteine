@@ -1010,7 +1010,12 @@ fn names_cannot_deceive() {
     for name in ["Rechnung\u{202E}fdp.exe", "a.txt\nX:\\Bilder\\b.\tjpg"] {
         b.add(dir, name, Kind::File(40 << 30), 0);
     }
-    let mut rig = shown(b.build(), vec2(1280.0, 800.0));
+    let mut rig = shown(small(), vec2(1280.0, 800.0));
+    // the font for Linux has no sign for that, there it is a box
+    rig.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    rig.state_mut().view.session.invent(Vec::new(), b.build(), Duration::ZERO);
+    rig.state_mut().view.session.read("X:".as_ref());
+    until(&mut rig, |v| !v.session.is_busy());
     fn texts(shape: &egui::Shape, all: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => all.push(text.galley.job.text.clone()),
@@ -1099,9 +1104,13 @@ fn a_crash_in_the_background_is_no_endless_wait() {
 #[test]
 fn escape_cancels() {
     let dir = tempfile::tempdir().unwrap();
-    // so large that comparing them takes a while, and yet nothing is written
+    // so large that comparing them takes a while. Hardly anything is written, but something: Linux says of empty files that
+    // they take up nothing, and those are not compared. On NTFS they take up their full size.
+    let size = if cfg!(windows) { 512 << 20 } else { 4 << 30 };
     for name in ["a", "b", "c", "d"] {
-        std::fs::File::create(dir.path().join(name)).unwrap().set_len(512 << 20).unwrap();
+        let mut file = std::fs::File::create(dir.path().join(name)).unwrap();
+        std::io::Write::write_all(&mut file, b"a").unwrap();
+        file.set_len(size).unwrap();
     }
     let path = space::scan::tidy(dir.path().to_str().unwrap());
     let mut rig = rig(vec2(1000.0, 700.0), Arc::new(nothing_stays), |view| view.session.read(&path));
