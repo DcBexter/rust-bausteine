@@ -209,13 +209,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Another file took the name after the last check: it goes back, and the bin forgets it. Uses the real bin, so
-    /// only with `FILES_SYSTEM_TESTS=1`.
+    /// Another file took the name after the last check: it goes back, and the bin forgets it.
     #[test]
+    #[ignore = "uses the real recycle bin, needs FILES_SYSTEM_TESTS=1"]
     fn exchanged_files_stay() {
-        if std::env::var_os("FILES_SYSTEM_TESTS").is_none_or(|v| v != "1") {
-            return;
-        }
+        crate::tests::allowed();
         let dir = std::env::temp_dir().join(format!("files-test-exchanged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let folder = sys::reopen(&sys::open_path(&dir).unwrap()).unwrap();

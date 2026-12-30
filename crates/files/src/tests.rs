@@ -1,6 +1,7 @@
 //! The tests work only in folders of their own below the temp folder. `FILES_TEST_PLACES` names more folders, on
-//! drives of another kind (FAT32, exFAT, a share), separated as in `PATH`. With `FILES_SYSTEM_TESTS=1` they also use
-//! the real recycle bin and register a cloud folder. The CI sets both.
+//! drives of another kind (FAT32, exFAT, a share), separated as in `PATH`. Those that use the real recycle
+//! bin, mount something or register a cloud folder are ignored and run with `FILES_SYSTEM_TESTS=1` and `--ignored`. The
+//! CI does both.
 
 use std::fs;
 use std::sync::atomic::AtomicUsize;
@@ -45,8 +46,9 @@ fn places() -> Vec<PathBuf> {
     std::iter::once(std::env::temp_dir()).chain(more).collect()
 }
 
-fn system_tests() -> bool {
-    std::env::var_os("FILES_SYSTEM_TESTS").is_some_and(|v| v == "1")
+/// Nobody reaches into the real bin by `--ignored` alone.
+pub(crate) fn allowed() {
+    assert!(std::env::var_os("FILES_SYSTEM_TESTS").is_some_and(|v| v == "1"), "only with FILES_SYSTEM_TESTS=1");
 }
 
 static GO: AtomicBool = AtomicBool::new(false);
@@ -300,13 +302,11 @@ fn lock_up(folder: &Path, on: bool) {
     }
 }
 
-/// Something mounted in a folder is another place, as a link is: it stays, and so does everything on it. Needs the
-/// rights of an administrator, so only with `FILES_SYSTEM_TESTS=1`.
+/// Something mounted in a folder is another place, as a link is: it stays, and so does everything on it.
 #[test]
+#[ignore = "mounts drives, needs FILES_SYSTEM_TESTS=1 and administrator rights"]
 fn mounted_drives_stay() {
-    if !system_tests() {
-        return;
-    }
+    allowed();
     // Windows mounts whole drives, Linux here a folder of the same drive and one of another.
     for base in places().into_iter().filter(|base| cfg!(unix) || base.components().count() == 2) {
         let (dir, there) = (scratch(), scratch_in(&base));
@@ -945,13 +945,12 @@ fn the_drive_of_the_temp_folder_is_listed() {
     assert!(drives.iter().any(|d| temp.starts_with(&d.root)), "{temp:?} {drives:?}");
 }
 
-/// Into the real recycle bin, and out of it again: only with `FILES_SYSTEM_TESTS=1`. On every kind of drive a file is in
+/// Into the real recycle bin, and out of it again. On every kind of drive a file is in
 /// the bin afterwards, or it is still there and reported.
 #[test]
+#[ignore = "uses the real recycle bin, needs FILES_SYSTEM_TESTS=1"]
 fn files_go_into_the_recycle_bin() {
-    if !system_tests() {
-        return;
-    }
+    allowed();
     for base in places() {
         let dir = scratch_in(&base);
         for i in 0..200 {
@@ -1056,10 +1055,9 @@ fn content(folder: &Path) -> Vec<(PathBuf, String)> {
 /// Into the real bin as well: a folder with files, a link and an empty folder is one entry there, and looks as before.
 /// On a drive without a bin it stays as it was.
 #[test]
+#[ignore = "uses the real recycle bin, needs FILES_SYSTEM_TESTS=1"]
 fn folders_go_into_the_recycle_bin_as_a_whole() {
-    if !system_tests() {
-        return;
-    }
+    allowed();
     for base in places() {
         let (dir, outside) = (scratch_in(&base), scratch());
         // FAT knows no links.
@@ -1144,12 +1142,11 @@ fn a_folder_swapped_for_a_link_stays() {
     unlink(&sub);
 }
 
-/// The same at any moment, also right before the move, and with a folder inside: only with the real bin.
+/// The same at any moment, also right before the move, and with a folder inside.
 #[test]
+#[ignore = "uses the real recycle bin, needs FILES_SYSTEM_TESTS=1"]
 fn swapped_links_on_the_way_into_the_bin() {
-    if !system_tests() {
-        return;
-    }
+    allowed();
     let (dir, outside) = (scratch(), scratch());
     let (sub, aside, inner) = (dir.join("sub"), dir.join("aside"), dir.join("sub/inner"));
     let before = content(&outside);
@@ -1191,10 +1188,9 @@ fn swapped_links_on_the_way_into_the_bin() {
 
 /// More than the bin of a small drive takes: it stays or it is in the bin, but it is never gone. The CI has such drives.
 #[test]
+#[ignore = "uses the real recycle bin, needs FILES_SYSTEM_TESTS=1"]
 fn folders_too_large_for_the_bin_are_not_lost() {
-    if !system_tests() {
-        return;
-    }
+    allowed();
     let mut stayed = Vec::new();
     for base in places().iter().skip(1) {
         let dir = scratch_in(base);
@@ -1222,12 +1218,11 @@ fn folders_too_large_for_the_bin_are_not_lost() {
 /// Files of a cloud folder are counted with what they take up here, never fetched and never removed.
 #[cfg(windows)]
 #[test]
+#[ignore = "registers a cloud folder, needs FILES_SYSTEM_TESTS=1"]
 fn cloud_files_are_left_alone() {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::CloudFilters::*;
-    if !system_tests() {
-        return;
-    }
+    allowed();
     let dir = scratch();
     let wide = |text: &OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
     let cloud = dir.join("sub").join("empty");
