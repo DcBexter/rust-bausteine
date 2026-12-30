@@ -10,6 +10,8 @@ from version import section
 
 HEADINGS = {"de": "Neu in", "en": "New in"}
 FALLBACK = {"de": "- Kleine Verbesserungen im Hintergrund", "en": "- Small improvements behind the scenes"}
+# statt der Punkte einer Bibliothek, wenn keiner davon zum Programm passt
+UPDATED = {"de": "- Update der gemeinsamen Bausteine auf Version {}", "en": "- Update of the shared components to version {}"}
 # ponytail: Wortliste statt Verstehen. Rutscht etwas durch, das Wort ergänzen oder den Punkt im Release der Bibliothek
 # unter eine andere Überschrift stellen, etwa „## Für Entwickler“.
 TECHNICAL = re.compile(
@@ -68,7 +70,8 @@ def compose(version, texts, before, now, releases, used=frozenset()):
         for repo, tag in changed.items():
             new = [r for r in releases(repo) if re.fullmatch(r"v\d+\.\d+\.\d+", r["tag_name"])
                    and number(before[repo]) < number(r["tag_name"]) <= number(tag)]
-            news += [point for r in new for point in for_people(section(r["body"], heading), used)]
+            fitting = [point for r in new for point in for_people(section(r["body"], heading), used)]
+            news += fitting or [UPDATED[language].format(tag.removeprefix("v"))]
         news = news or [FALLBACK[language]]
         # derselbe Punkt nur einmal, etwa wenn ihn ein PR schon aus der Bibliothek übernommen hat
         text += f"## {heading} {version}\n\n" + "\n".join(dict.fromkeys(news)) + "\n\n"
