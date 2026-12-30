@@ -764,8 +764,8 @@ impl Session {
         (self.wake)();
         if deleting.looks == LOOKS {
             let why = t(
-                "Seit der Prüfung der Kopien verging zu viel Zeit. Bitte noch einmal löschen:",
-                "Too much time went by since the copies were checked. Please delete again:",
+                "Seit der Prüfung der Kopien verging zu viel Zeit. Bitte noch einmal löschen.",
+                "Too much time went by since the copies were checked. Please delete again.",
             );
             let late = checked.paths.into_iter().map(|path| (why.to_string(), path));
             self.nothing_goes(checked.held.into_iter().chain(late).collect());
@@ -1971,7 +1971,10 @@ mod tests {
             let news = s.news();
             assert!(!s.is_busy() && s.go_ahead().is_none());
             let [News::Deleted(r)] = &news[..] else { panic!("{news:?}") };
-            assert!(r.done.is_empty() && r.problems[0].0.contains("zu viel Zeit"), "{r:?}");
+            assert!(
+                r.done.is_empty() && r.problems[0].0.ends_with("verging zu viel Zeit. Bitte noch einmal löschen."),
+                "{r:?}"
+            );
             assert_eq!(r.problems[0].1, dir.join("eins/a"));
         }
         // the second look can be ended as well
