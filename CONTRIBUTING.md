@@ -7,9 +7,19 @@ cargo test           # Tests
 cargo fmt
 cargo clippy --all-targets -- -D warnings
 cargo clippy -p rust-bausteine --all-features -- -D warnings
+cargo doc --workspace --no-deps   # mit RUSTDOCFLAGS="-D warnings"
 ```
 
-Wer in `ablauf` etwas ändert, startet dazu `python ablauf/test_version.py`, `python ablauf/test_neuerungen.py`, `python ablauf/test_neuerungen_mergen.py` und `pwsh ablauf/test_sonar.ps1`. Die Linux-Pakete prüft `sh ablauf/test_linux.sh` (unter Linux, mit Docker und rpm), sonst macht es die CI.
+Wer in `ablauf`, `installer` oder `.github` etwas ändert, startet dazu, was es betrifft. Alles davon macht sonst die CI:
+
+| Prüfung | Wofür | Braucht |
+| --- | --- | --- |
+| `python ablauf/test_version.py`, `test_neuerungen.py`, `test_neuerungen_mergen.py` | Nummer und Neuerungen | Python, git |
+| `pwsh ablauf/test_sonar.ps1` | SonarQube, nur das Lesen der Befunde | PowerShell |
+| `sh ablauf/test_apt.sh` | Installieren auf den Runnern | Linux |
+| `shellcheck ablauf/*.sh` und `actionlint` | Skripte und Workflows | Docker genügt, die Aufrufe stehen in [`ci.yml`](.github/workflows/ci.yml) |
+| `sh ablauf/test_linux.sh` | Linux-Pakete | Linux mit Docker und rpm |
+| `pwsh ablauf/test_setup.ps1` | Windows-Setup. Installiert wirklich, also nur auf einem Wegwerf-Rechner | Windows mit Inno Setup 6 |
 
 Unter Linux und Windows laufen dieselben Prüfungen bei jedem PR und Push auf `main`, bei reinen Textänderungen nur im PR (`.github/workflows/ci.yml`).
 
