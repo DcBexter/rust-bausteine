@@ -64,6 +64,6 @@ jobs:
           permission-pull-requests: write
           permission-checks: read
           permission-statuses: read
-      - run: python3 ablauf/neuerungen_mergen.py
+      - run: python3 ablauf/neuerungen_mergen.py --mergen
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}

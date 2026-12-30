@@ -1,5 +1,5 @@
 """python ablauf/test_neuerungen_mergen.py, GitHub ist nachgestellt"""
-import contextlib, io, json
+import contextlib, io, json, os, pathlib, subprocess, sys, tempfile
 
 import neuerungen_mergen as m
 
@@ -18,7 +18,8 @@ for bad in [
     assert m.foreign([NEWS, bad]) == [bad["filename"]], bad
 
 
-def play(files=(NEWS, GONE), branch="neuerungen-v1.2.0", pr=None, merges=(True,), checks=(), private=False, latest="v1.2.0"):
+def play(files=(NEWS, GONE), branch="neuerungen-v1.2.0", pr=None, merges=(True,), checks=(), private=False, latest="v1.2.0",
+         login=""):
     """Spielt einen Lauf durch: Exit-Code, die Aufrufe, die etwas ändern, und die Ausgabe"""
     calls, merges = [], list(merges)
 
@@ -35,6 +36,8 @@ def play(files=(NEWS, GONE), branch="neuerungen-v1.2.0", pr=None, merges=(True,)
         if args[:2] == ("pr", "view"):
             return json.dumps({"statusCheckRollup": list(checks)})
         path = args[-1]
+        if login and path.startswith("installation"):
+            raise m.GhError(login)
         answers = {
             "installation/repositories": [{"repositories": [
                 {"full_name": "o/r", "name": "r", "default_branch": "main", "private": private, "archived": False}]}],
@@ -53,9 +56,9 @@ def play(files=(NEWS, GONE), branch="neuerungen-v1.2.0", pr=None, merges=(True,)
     m.gh, m.time.sleep, code, out = gh, lambda _: None, None, io.StringIO()
     with contextlib.redirect_stdout(out):
         try:
-            m.main()
+            m.main("--mergen")
         except SystemExit as end:
-            code = int(end.code)
+            code = int(end.code or 0)
     return code, calls, out.getvalue()
 
 
@@ -71,6 +74,11 @@ for nothing in [{"latest": None}, {"branch": "x"}, {"branch": "neuerungen-v1.1.0
 # fremde Änderungen im Branch kommen nicht an den Regeln vorbei
 code, calls, text = play(files=[NEWS, {"filename": "src/main.rs", "status": "modified"}])
 assert (code, calls) == (0, []) and "::warning::o/r: neuerungen-v1.2.0 ändert mehr" in text
+# GitHub nennt höchstens 300 Dateien: Fehlt vielleicht etwas in der Liste, mergt es ein Mensch
+many = [{"filename": f"neuerungen/{n}.md", "status": "removed"} for n in range(299)]
+assert play(files=many)[:2] == (0, ["create", "merge 7"])
+code, calls, text = play(files=[NEWS, *many])
+assert (code, calls) == (0, []) and "::warning::o/r: neuerungen-v1.2.0 ändert zu viele Dateien" in text
 # PRs von anderen bleiben, wie sie sind
 assert play(pr=theirs)[:2] == (0, [])
 assert play(pr=ours)[:2] == (0, ["merge 5"])
@@ -83,4 +91,27 @@ assert play(merges=(False,), pr=ours)[:2] == (0, ["merge 5"])
 # irgendwann ist Schluss
 code, calls, _ = play(merges=(False,))
 assert code == 1 and calls.count("merge 7") == m.ROUNDS
+# falsches Token: eine Meldung statt eines Tracebacks
+code, calls, text = play(login="gh: Resource not accessible (HTTP 403)")
+assert (code, calls) == (1, []) and text.startswith("::error::") and "HTTP 403" in text
+
+
+def call(*args):
+    """Startet das Skript wirklich, aber ohne Anmeldung und ohne gh: Es kann nichts erreichen, auch wenn es das versucht"""
+    with tempfile.TemporaryDirectory() as empty:
+        env = {name: value for name, value in os.environ.items() if name.upper() not in ("GH_TOKEN", "GITHUB_TOKEN", "PATH")}
+        env |= {"PATH": empty, "GH_CONFIG_DIR": empty, "PYTHONIOENCODING": "cp1252"}
+        done = subprocess.run([sys.executable, pathlib.Path(m.__file__), *args], capture_output=True, env=env, cwd=empty)
+        return done.returncode, done.stdout.decode("utf-8"), done.stderr.decode("utf-8")
+
+
+# nur mit dem Schalter geht es los, sonst steht da, was das Skript macht
+for args in [["-h"], ["--help"], ["--mergen", "--help"]]:
+    code, out, err = call(*args)
+    assert code == 0 and "„neuerungen-<Tag>“" in out and not err, args
+for args in [[], ["--mergne"], ["--mergen", "platzwart"]]:
+    code, out, err = call(*args)
+    assert code == 1 and "„neuerungen-<Tag>“" in err and not out, args
+code, out, err = call("--mergen")
+assert code == 1 and out.startswith("::error::") and not err, (out, err)
 print("ok")
