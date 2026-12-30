@@ -172,7 +172,7 @@ pub fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> Response) -> R
         if label.is_empty() {
             return response;
         }
-        let own = response.ctx.accesskit_node_builder(response.id, own_name).flatten();
+        let own = response.ctx.accesskit_node_builder(response.id, own_name).flatten().filter(|own| own != label);
         // takes the place of its own name
         let response = response.labelled_by(shown.inner.id);
         match own {
@@ -617,7 +617,7 @@ mod tests {
         fn line(ui: &mut Ui) -> Response {
             ui.text_edit_singleline(&mut String::from("Own"))
         }
-        let parts: [(&str, Part, Role, &str, Option<&str>); 10] = [
+        let parts: [(&str, Part, Role, &str, Option<&str>); 11] = [
             ("button", |ui| button(ui, "Own"), Role::Button, "Row Own", None),
             ("sign", |ui| icon_button(ui, icon::X, "Own"), Role::Button, "Row Own", None),
             ("checkbox", |ui| ui.checkbox(&mut false, "Own"), Role::CheckBox, "Row Own", None),
@@ -633,6 +633,14 @@ mod tests {
                 Some("5"),
             ),
             ("field", line, Role::TextInput, "Row", Some("Own")),
+            // named like the row by the program itself: once is enough
+            (
+                "number, named",
+                |ui| ui.add(egui::DragValue::new(&mut 5)).accessible_name("Row"),
+                Role::SpinButton,
+                "Row",
+                Some("5"),
+            ),
             // a tooltip is read as the description, it is no text of the widget
             ("list, tooltip", |ui| combo(ui).on_hover_text("Tip"), Role::ComboBox, "Row", Some("Own")),
             ("field, tooltip", |ui| line(ui).on_hover_text("Tip"), Role::TextInput, "Row", Some("Own")),
