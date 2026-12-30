@@ -264,9 +264,14 @@ fn step_by_keys(ctx: &Context) -> i64 {
     keys.into_iter().map(|(k, by)| by * ctx.input_mut(|i| count(i, k)) as i64).sum()
 }
 
+/// Whether this key was pressed. It counts only once.
+fn hit(ctx: &Context, m: Modifiers, k: Key) -> bool {
+    ctx.input_mut(|i| i.consume_key(m, k))
+}
+
 /// The keys for the menu of what the keys are at.
 fn wants_menu(ctx: &Context) -> bool {
-    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Menu) || i.consume_key(Modifiers::SHIFT, Key::F10))
+    hit(ctx, Modifiers::NONE, Key::Menu) || hit(ctx, Modifiers::SHIFT, Key::F10)
 }
 
 impl View {
@@ -768,22 +773,21 @@ impl View {
         if dialog || self.message.is_some() || self.session.question().is_some() {
             return;
         }
-        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         // in a menu or in the search this key is for that
         if !egui::Popup::is_any_open(ctx)
             && !self.files.typing
             && let Some(stop) = self.what_to_stop()
-            && hit(Modifiers::NONE, Key::Escape)
+            && hit(ctx, Modifiers::NONE, Key::Escape)
         {
             self.todo.push(stop);
         }
         if self.session.tree().is_none() {
             return;
         }
-        if hit(Modifiers::COMMAND, Key::F) {
+        if hit(ctx, Modifiers::COMMAND, Key::F) {
             self.files.focus = true;
         }
-        if hit(Modifiers::NONE, Key::F5) {
+        if hit(ctx, Modifiers::NONE, Key::F5) {
             self.todo.push(Do::ReadAgain(self.session.tree().map_or(0, |t| t.root)));
         }
         let focused = ctx.memory(|m| m.focused());
@@ -794,26 +798,30 @@ impl View {
             return self.type_keys(ctx);
         }
         // what is typed into a field or meant for a button is not for the list
-        if focused.is_some_and(|id| Some(id) != self.list) {
-            return;
+        if focused.is_none_or(|id| Some(id) == self.list) {
+            self.list_keys(ctx);
         }
-        if hit(Modifiers::SHIFT, Key::Delete) {
+    }
+
+    /// The keys in the list in front.
+    fn list_keys(&mut self, ctx: &Context) {
+        if hit(ctx, Modifiers::SHIFT, Key::Delete) {
             self.todo.push(Do::Delete(Way::ForGood));
-        } else if hit(Modifiers::NONE, Key::Delete) {
+        } else if hit(ctx, Modifiers::NONE, Key::Delete) {
             self.todo.push(Do::Delete(Way::Bin));
         }
-        if hit(Modifiers::COMMAND, Key::Z) {
+        if hit(ctx, Modifiers::COMMAND, Key::Z) {
             self.todo.push(Do::Undo);
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.todo.push(Do::CopyPath);
         }
-        if self.session.offers.properties && hit(Modifiers::ALT, Key::Enter) {
+        if self.session.offers.properties && hit(ctx, Modifiers::ALT, Key::Enter) {
             self.todo.push(Do::Properties);
-        } else if hit(Modifiers::NONE, Key::Enter) {
+        } else if hit(ctx, Modifiers::NONE, Key::Enter) {
             self.enter();
         }
-        if hit(Modifiers::NONE, Key::Backspace) {
+        if hit(ctx, Modifiers::NONE, Key::Backspace) {
             self.todo.push(Do::ZoomOut);
         }
         if wants_menu(ctx) && self.sel.cur != NONE {
@@ -845,7 +853,7 @@ impl View {
         };
         self.type_cur = cur;
         self.type_moved = (step != 0, wants_menu(ctx));
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+        if hit(ctx, Modifiers::NONE, Key::Space) {
             self.todo.push(Do::Only((self.only != Some(cur)).then_some(cur)));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {

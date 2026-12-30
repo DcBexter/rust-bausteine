@@ -7,7 +7,7 @@ use crate::parts::{
 use crate::parts::{item, name_of, paint_row, path_text, say, short, width};
 use crate::rows::{Rows, reveal_name};
 use crate::sort::Key::{By, Share};
-use crate::{Do, MOST_ROWS, Tab, View, color};
+use crate::{Do, MOST_ROWS, Message, Tab, View, color};
 use egui::accesskit::Role;
 use egui::{
     Align, Align2, CentralPanel, Color32, FontId, Frame, IdSalt, Layout, Margin, Panel, Pos2, Rect, Response, RichText,
@@ -20,7 +20,7 @@ use space::scan::Drive;
 use space::search::By::{Alloc, Dirs, Files, Folder, Name, Size, Time};
 use space::text::{bytes, count, decimal, files, german, harmless, percent, t};
 use space::tree::{GONE, NONE, Tree};
-use space::{Action, Way};
+use space::{Action, Question, Way};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -171,54 +171,58 @@ impl View {
         let p = pal(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = step::XS;
-            let idle = self.session.deleting().is_none() && !self.session.is_restoring();
-            let home = t("Anderes Laufwerk oder anderen Ordner wählen", "Choose another drive or folder");
-            if ui.add_enabled_ui(idle, |ui| icon_button(ui, icon::HOUSE, home)).inner.clicked() {
-                self.todo.push(Do::Home);
-            }
-            if self.session.reading().is_some() {
-                if icon_button(ui, icon::X, t("Abbrechen (Esc)", "Cancel (Esc)")).clicked() {
-                    self.todo.push(Do::Stop);
-                }
-            } else {
-                let again = t("Neu einlesen (F5)", "Read again (F5)");
-                if ui.add_enabled_ui(idle, |ui| icon_button(ui, icon::ARROW_CLOCKWISE, again)).inner.clicked() {
-                    self.todo.push(Do::ReadAgain(tree.root));
-                }
-            }
-            if self.session.restore.is_some() {
-                let back = t(
-                    "Rückgängig: aus dem Papierkorb zurückholen (Strg+Z)",
-                    "Undo: bring back from the recycle bin (Ctrl+Z)",
-                );
-                let can = self.session.can_undo();
-                if ui.add_enabled_ui(can, |ui| icon_button(ui, icon::ARROW_U_UP_LEFT, back)).inner.clicked() {
-                    self.todo.push(Do::Undo);
-                }
-            }
+            self.head_buttons(ui, tree);
             ui.spacing_mut().item_spacing.x = step::S;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.options_button(ui);
-                let root = tree.node(tree.root);
-                let (took, by_table, note) = self.session.how();
-                let all = count(root.files as u64 + root.dirs as u64);
-                let text = format!("{all} {} {} s", t("Einträge in", "entries in"), decimal(took.as_secs_f64(), 1));
-                let mut how = if by_table {
-                    t(
-                        "Direkt aus der Dateitabelle des Laufwerks gelesen",
-                        "Read straight from the file table of the drive",
-                    )
-                    .to_string()
-                } else {
-                    t("Ordner für Ordner gelesen", "Read folder by folder").to_string()
-                };
-                how.extend(note.into_iter().flat_map(|n| ["\n", n]));
                 if ui.available_width() > 560.0 {
-                    ui.label(weak(ui, text)).on_hover_text(how);
+                    self.how_read(ui, tree);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.what_was_read(ui, tree, p));
             });
         });
+    }
+
+    fn head_buttons(&mut self, ui: &mut Ui, tree: &Tree) {
+        let idle = self.session.deleting().is_none() && !self.session.is_restoring();
+        let home = t("Anderes Laufwerk oder anderen Ordner wählen", "Choose another drive or folder");
+        if ui.add_enabled_ui(idle, |ui| icon_button(ui, icon::HOUSE, home)).inner.clicked() {
+            self.todo.push(Do::Home);
+        }
+        if self.session.reading().is_some() {
+            if icon_button(ui, icon::X, t("Abbrechen (Esc)", "Cancel (Esc)")).clicked() {
+                self.todo.push(Do::Stop);
+            }
+        } else {
+            let again = t("Neu einlesen (F5)", "Read again (F5)");
+            if ui.add_enabled_ui(idle, |ui| icon_button(ui, icon::ARROW_CLOCKWISE, again)).inner.clicked() {
+                self.todo.push(Do::ReadAgain(tree.root));
+            }
+        }
+        if self.session.restore.is_some() {
+            let back = t(
+                "Rückgängig: aus dem Papierkorb zurückholen (Strg+Z)",
+                "Undo: bring back from the recycle bin (Ctrl+Z)",
+            );
+            let can = self.session.can_undo();
+            if ui.add_enabled_ui(can, |ui| icon_button(ui, icon::ARROW_U_UP_LEFT, back)).inner.clicked() {
+                self.todo.push(Do::Undo);
+            }
+        }
+    }
+
+    fn how_read(&self, ui: &mut Ui, tree: &Tree) {
+        let root = tree.node(tree.root);
+        let (took, by_table, note) = self.session.how();
+        let all = count(root.files as u64 + root.dirs as u64);
+        let text = format!("{all} {} {} s", t("Einträge in", "entries in"), decimal(took.as_secs_f64(), 1));
+        let how = if by_table {
+            t("Direkt aus der Dateitabelle des Laufwerks gelesen", "Read straight from the file table of the drive")
+        } else {
+            t("Ordner für Ordner gelesen", "Read folder by folder")
+        };
+        let how: String = [how].into_iter().chain(note.into_iter().flat_map(|n| ["\n", n])).collect();
+        ui.label(weak(ui, text)).on_hover_text(how);
     }
 
     fn what_was_read(&mut self, ui: &mut Ui, tree: &Tree, p: &egui_look::Pal) {
@@ -297,36 +301,10 @@ impl View {
 
     /// What is going on, what was done, or what is chosen; and what can be done with it.
     fn foot(&mut self, ui: &mut Ui, tree: &Tree) {
-        let p = pal(ui);
         ui.horizontal(|ui| {
             let high = sizes(ui.ctx()).height;
             ui.set_min_height(high);
-            if let Some((way, at, of)) = self.session.deleting() {
-                let what = match way {
-                    Way::ForGood => t("Wird gelöscht:", "Deleting:"),
-                    Way::Bin => t("In den Papierkorb:", "To the recycle bin:"),
-                };
-                let text = format!("{what} {} {} {}", count(at as u64), t("von", "of"), count(of as u64));
-                spinner(ui, high).labelled_by(ui.label(text).id);
-                if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
-                    self.todo.push(Do::Ask(Action::StopDelete));
-                }
-                return;
-            }
-            if self.session.is_restoring() {
-                let what = t("Wird aus dem Papierkorb zurückgeholt …", "Being brought back from the recycle bin …");
-                let sign = spinner(ui, high);
-                let text = ui.label(what);
-                announce(&text, what);
-                sign.labelled_by(text.id);
-                return;
-            }
-            if let Some((job, _)) = self.session.reading() {
-                let sign = spinner(ui, high);
-                let found = format!("… {}", files(job.p.files.load(Relaxed) as u64));
-                let room = ui.available_width() - ui.spacing().item_spacing.x - width(ui, &found);
-                sign.labelled_by(cut(ui, room, |ui| ui.label(path_text(&job.path))).id);
-                ui.label(found);
+            if self.what_goes_on(ui, high) {
                 return;
             }
             let (many, sum) = self.sel.sum;
@@ -334,33 +312,67 @@ impl View {
                 if many > 0 {
                     self.foot_buttons(ui, many, sum);
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let line = if !self.note.is_empty() {
-                        RichText::new(format!("{}  {}", icon::CHECK_CIRCLE, self.note)).color(p.good)
-                    } else if many == 1
-                        && let Some(id) = Self::only_one(&self.sel.ids, tree)
-                    {
-                        // the name at its end matters most
-                        let (path, room) = (path_text(&tree.path_of(id)), ui.available_width());
-                        let end = end_of(&path, |end| width(ui, end) <= room);
-                        ui.add(egui::Label::new(weak(ui, end)).truncate()).on_hover_text(path);
-                        return;
-                    } else if many > 0 {
-                        weak(ui, format!("{} {}", count(many as u64), t("ausgewählt", "selected")))
-                    } else {
-                        let how = t(
-                            "Nichts ausgewählt. Mit Strg oder Umschalt mehrere auf einmal.",
-                            "Nothing selected. Ctrl or Shift for several at once.",
-                        );
-                        weak(ui, how)
-                    };
-                    let shown = ui.add(egui::Label::new(line).truncate());
-                    if !self.note.is_empty() {
-                        announce(&shown, &self.note);
-                    }
-                });
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.what_is_chosen(ui, tree, many));
             });
         });
+    }
+
+    /// Deleting, bringing back or reading. False when there is nothing of that.
+    fn what_goes_on(&mut self, ui: &mut Ui, high: f32) -> bool {
+        if let Some((way, at, of)) = self.session.deleting() {
+            let what = match way {
+                Way::ForGood => t("Wird gelöscht:", "Deleting:"),
+                Way::Bin => t("In den Papierkorb:", "To the recycle bin:"),
+            };
+            let text = format!("{what} {} {} {}", count(at as u64), t("von", "of"), count(of as u64));
+            spinner(ui, high).labelled_by(ui.label(text).id);
+            if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
+                self.todo.push(Do::Ask(Action::StopDelete));
+            }
+            return true;
+        }
+        if self.session.is_restoring() {
+            let what = t("Wird aus dem Papierkorb zurückgeholt …", "Being brought back from the recycle bin …");
+            let sign = spinner(ui, high);
+            let text = ui.label(what);
+            announce(&text, what);
+            sign.labelled_by(text.id);
+            return true;
+        }
+        let Some((job, _)) = self.session.reading() else { return false };
+        let sign = spinner(ui, high);
+        let found = format!("… {}", files(job.p.files.load(Relaxed) as u64));
+        let room = ui.available_width() - ui.spacing().item_spacing.x - width(ui, &found);
+        sign.labelled_by(cut(ui, room, |ui| ui.label(path_text(&job.path))).id);
+        ui.label(found);
+        true
+    }
+
+    /// What was done, or what is chosen.
+    fn what_is_chosen(&self, ui: &mut Ui, tree: &Tree, many: usize) {
+        let line = if !self.note.is_empty() {
+            RichText::new(format!("{}  {}", icon::CHECK_CIRCLE, self.note)).color(pal(ui).good)
+        } else if many == 1
+            && let Some(id) = Self::only_one(&self.sel.ids, tree)
+        {
+            // the name at its end matters most
+            let (path, room) = (path_text(&tree.path_of(id)), ui.available_width());
+            let end = end_of(&path, |end| width(ui, end) <= room);
+            ui.add(egui::Label::new(weak(ui, end)).truncate()).on_hover_text(path);
+            return;
+        } else if many > 0 {
+            weak(ui, format!("{} {}", count(many as u64), t("ausgewählt", "selected")))
+        } else {
+            let how = t(
+                "Nichts ausgewählt. Mit Strg oder Umschalt mehrere auf einmal.",
+                "Nothing selected. Ctrl or Shift for several at once.",
+            );
+            weak(ui, how)
+        };
+        let shown = ui.add(egui::Label::new(line).truncate());
+        if !self.note.is_empty() {
+            announce(&shown, &self.note);
+        }
     }
 
     /// The one that counts: the others lie in it.
@@ -696,7 +708,6 @@ impl View {
         ];
         let (scroll, menu) = std::mem::take(&mut self.type_moved);
         let mut clicked = None;
-        let all = tree.node(tree.root).alloc.max(1) as f64;
         let (types, colors, only, todo) = (&self.types, &self.colors, self.only, &mut self.todo);
         let table = Table {
             name: t("Dateitypen", "File types"),
@@ -711,22 +722,8 @@ impl View {
         };
         let shown = table.show(ui, |ui, i, cells, r| {
             let id = types[i];
-            let (e, on, name) = (&tree.exts[id as usize], only == Some(id), ext_name(tree, id));
-            let share = e.alloc as f64 / all;
-            say(r, Role::Row, on, || {
-                format!("{name}, {}, {}, {}", bytes(e.alloc), percent(share), files(e.files as u64))
-            });
-            paint_row(ui, r, on, false);
-            let c = cells[0];
-            swatch(ui, pos2(c.left() + 13.0, c.center().y), color(colors[id as usize]));
-            text(ui, c, c.left() + 26.0, &name, pal(ui).text);
-            if let Some(&c) = cells.get(1) {
-                share_cell(ui, c, share);
-            }
-            let ink = if on { pal(ui).text } else { pal(ui).weak };
-            for (c, s) in cells.iter().skip(2).zip([bytes(e.alloc), count(e.files as u64)]) {
-                number(ui, *c, s, ink);
-            }
+            let on = only == Some(id);
+            type_row(ui, tree, id, color(colors[id as usize]), on, cells, r);
             if r.clicked() || r.secondary_clicked() {
                 clicked = Some(id);
             }
@@ -735,14 +732,7 @@ impl View {
             } else if r.clicked() {
                 todo.push(Do::Only(if on { None } else { Some(id) }));
             }
-            context_menu(r, |ui| {
-                if item(ui, true, t("Auf der Karte hervorheben", "Highlight on the map"), "") {
-                    todo.push(Do::Only(Some(id)));
-                }
-                if item(ui, true, t("Diese Dateien auflisten", "List these files"), "") {
-                    todo.push(Do::FilesOf(id));
-                }
-            });
+            context_menu(r, |ui| type_menu(ui, todo, id));
         });
         self.type_list = Some(shown.list);
         self.type_cur = clicked.unwrap_or(self.type_cur);
@@ -872,18 +862,7 @@ impl View {
 
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(m) = self.message.take() {
-            let sign = if m.bad { icon::WARNING } else { icon::INFO };
-            let r = egui_look::dialog(ctx, &format!("{sign}  {}", m.title), 500.0, |ui| {
-                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for l in m.lines.iter().take(200) {
-                        ui.add(egui::Label::new(l).wrap().selectable(true));
-                    }
-                });
-                egui_look::buttons(ui, |ui| egui_look::main_button(ui, "OK").clicked())
-            });
-            if !(r.inner || r.should_close()) {
-                self.message = Some(m);
-            }
+            self.message = (!was_read(ctx, &m)).then_some(m);
             return;
         }
         let (Some(q), Some(tree)) = (self.session.question().cloned(), self.session.tree().cloned()) else { return };
@@ -891,6 +870,10 @@ impl View {
         if self.todo.iter().any(|a| matches!(a, Do::Answer(_))) {
             return;
         }
+        self.ask(ctx, &q, &tree);
+    }
+
+    fn ask(&mut self, ctx: &egui::Context, q: &Question, tree: &Tree) {
         let for_good = q.way == Way::ForGood;
         let head = if for_good {
             format!("{}  {}", icon::WARNING, t("Endgültig löschen?", "Delete for good?"))
@@ -901,24 +884,7 @@ impl View {
         let r = egui_look::dialog(ctx, &head, 500.0, |ui| {
             let p = pal(ui);
             ui.label(title(format!("{} · {}", bytes(q.bytes), files(q.files)), Self::text_size(ui)));
-            // each that stays takes its room from the list, or the buttons would not be seen in a small window
-            let warnings = q.warnings();
-            what_goes(ui, &tree, &q.ids, 180.0 - 26.0 * (q.stays.len().min(5) + warnings.len()).min(6) as f32);
-            for (id, why) in q.stays.iter().take(5) {
-                let path = path_text(&tree.path_of(*id));
-                let room = ui.available_width();
-                let whole = |end: &str| format!("{} {end}. {why}", t("Bleibt stehen:", "Stays:"));
-                let text = whole(&end_of(&path, |end| width(ui, whole(end)) <= room));
-                ui.label(RichText::new(text).color(p.warn)).on_hover_text(path);
-            }
-            if q.stays.len() > 5 {
-                let more = count(q.stays.len() as u64 - 5);
-                ui.label(RichText::new(format!("… {} {more}", t("und weitere:", "and more:"))).color(p.warn));
-            }
-            for (text, bad) in warnings {
-                let text = format!("{}  {text}", if bad { icon::WARNING } else { icon::INFO });
-                ui.label(RichText::new(text).color(if bad { p.danger } else { p.text }));
-            }
+            what_goes_and_stays(ui, tree, q);
             if for_good {
                 let text = t("Das lässt sich nicht rückgängig machen.", "This cannot be undone.");
                 ui.label(RichText::new(text).color(p.danger));
@@ -957,6 +923,32 @@ fn place(tree: &Tree, id: u32) -> String {
     if id == tree.root { t("Überall", "Everywhere").into() } else { format!("In {}", quoted(tree, id)) }
 }
 
+fn type_row(ui: &Ui, tree: &Tree, id: u32, dot: Color32, on: bool, cells: &[Rect], r: &Response) {
+    let (e, name) = (&tree.exts[id as usize], ext_name(tree, id));
+    let share = e.alloc as f64 / tree.node(tree.root).alloc.max(1) as f64;
+    say(r, Role::Row, on, || format!("{name}, {}, {}, {}", bytes(e.alloc), percent(share), files(e.files as u64)));
+    paint_row(ui, r, on, false);
+    let c = cells[0];
+    swatch(ui, pos2(c.left() + 13.0, c.center().y), dot);
+    text(ui, c, c.left() + 26.0, &name, pal(ui).text);
+    if let Some(&c) = cells.get(1) {
+        share_cell(ui, c, share);
+    }
+    let ink = if on { pal(ui).text } else { pal(ui).weak };
+    for (c, s) in cells.iter().skip(2).zip([bytes(e.alloc), count(e.files as u64)]) {
+        number(ui, *c, s, ink);
+    }
+}
+
+fn type_menu(ui: &mut Ui, todo: &mut Vec<Do>, id: u32) {
+    if item(ui, true, t("Auf der Karte hervorheben", "Highlight on the map"), "") {
+        todo.push(Do::Only(Some(id)));
+    }
+    if item(ui, true, t("Diese Dateien auflisten", "List these files"), "") {
+        todo.push(Do::FilesOf(id));
+    }
+}
+
 /// Which duplicates to choose, to move them to the recycle bin then.
 fn mark_menu(ui: &mut Ui, todo: &mut Vec<Do>, tree: &Tree, folders: &[dups::Spare]) {
     let mut line = |ui: &mut Ui, name: &str, sum: &str, which: Which| {
@@ -992,6 +984,20 @@ fn content() -> &'static str {
     t("So groß ist der Inhalt", "So large is the content")
 }
 
+/// Shows a message. True when it can go.
+fn was_read(ctx: &egui::Context, m: &Message) -> bool {
+    let sign = if m.bad { icon::WARNING } else { icon::INFO };
+    let r = egui_look::dialog(ctx, &format!("{sign}  {}", m.title), 500.0, |ui| {
+        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for l in m.lines.iter().take(200) {
+                ui.add(egui::Label::new(l).wrap().selectable(true));
+            }
+        });
+        egui_look::buttons(ui, |ui| egui_look::main_button(ui, "OK").clicked())
+    });
+    r.inner || r.should_close()
+}
+
 /// The buttons below the question.
 fn yes_or_no(ui: &mut Ui, for_good: bool) -> Option<bool> {
     let go = if for_good {
@@ -1001,6 +1007,28 @@ fn yes_or_no(ui: &mut Ui, for_good: bool) -> Option<bool> {
     };
     let no = egui_look::button(ui, t("Abbrechen", "Cancel"));
     go.clicked().then_some(true).or(no.clicked().then_some(false))
+}
+
+/// What the person must know before saying yes.
+fn what_goes_and_stays(ui: &mut Ui, tree: &Tree, q: &Question) {
+    let (p, warnings) = (pal(ui), q.warnings());
+    // each that stays takes its room from the list, or the buttons would not be seen in a small window
+    what_goes(ui, tree, &q.ids, 180.0 - 26.0 * (q.stays.len().min(5) + warnings.len()).min(6) as f32);
+    for (id, why) in q.stays.iter().take(5) {
+        let path = path_text(&tree.path_of(*id));
+        let room = ui.available_width();
+        let whole = |end: &str| format!("{} {end}. {why}", t("Bleibt stehen:", "Stays:"));
+        let text = whole(&end_of(&path, |end| width(ui, whole(end)) <= room));
+        ui.label(RichText::new(text).color(p.warn)).on_hover_text(path);
+    }
+    if q.stays.len() > 5 {
+        let more = count(q.stays.len() as u64 - 5);
+        ui.label(RichText::new(format!("… {} {more}", t("und weitere:", "and more:"))).color(p.warn));
+    }
+    for (text, bad) in warnings {
+        let (sign, ink) = if bad { (icon::WARNING, p.danger) } else { (icon::INFO, p.text) };
+        ui.label(RichText::new(format!("{sign}  {text}")).color(ink));
+    }
 }
 
 fn what_goes(ui: &mut Ui, tree: &Tree, list: &[u32], high: f32) {

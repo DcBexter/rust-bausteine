@@ -224,7 +224,7 @@ pub(crate) struct Shown {
 }
 
 impl Table<'_> {
-    pub fn show(self, ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize, &[Rect], &Response)) -> Shown {
+    pub fn show(mut self, ui: &mut Ui, mut row: impl FnMut(&mut Ui, usize, &[Rect], &Response)) -> Shown {
         let (p, high) = (pal(ui), row_height(ui));
         if self.widths.len() != self.cols.len() {
             *self.widths = self.cols.iter().map(|c| c.1).collect();
@@ -233,20 +233,55 @@ impl Table<'_> {
         let whole = ui.available_width() - 10.0;
         let (shown, first) = fitting(self.widths, whole);
         let left = ui.cursor().left();
-        let widths = self.widths.clone();
+        let mut widths = self.widths[..shown].to_vec();
+        widths[0] = first;
         let cells = |y: egui::Rangef| -> Vec<Rect> {
             let mut x = left;
-            (0..shown)
-                .map(|i| {
-                    let w = if i == 0 { first } else { widths[i] };
-                    x += w;
-                    Rect::from_x_y_ranges(x - w..=x, y)
-                })
-                .collect()
+            let cell = |w: &f32| {
+                x += w;
+                Rect::from_x_y_ranges(x - w..=x, y)
+            };
+            widths.iter().map(cell).collect()
         };
         let (head, _) = ui.allocate_exact_size(vec2(whole, high + 2.0), Sense::hover());
+        let sorted = self.head(ui, id, cells(head.y_range()));
+        ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, p.line));
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        let rest = ui.available_rect_before_wrap();
+        let list = ui.interact(rest, id, Sense::focusable_noninteractive());
+        list.widget_info(|| WidgetInfo::labeled(Role::Grid, true, self.name));
+        self.take_keys(ui, &list);
+        let mut area = egui::ScrollArea::vertical().id_salt(self.name).auto_shrink([false, false]);
+        let key = id.with("scrolled");
+        let now = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+        let wanted = self.at.filter(|_| self.scroll || self.menu);
+        if let Some(y) = wanted.and_then(|at| scroll_to(at, high, now, ui.available_height())) {
+            area = area.vertical_scroll_offset(y);
+        }
+        let seen = area.show_rows(ui, high, self.rows, |ui, range| {
+            for i in range {
+                let (line, _) = ui.allocate_exact_size(vec2(whole, high), Sense::hover());
+                let r = ui.interact(line, id.with(i), Sense::CLICK);
+                if self.main && r.clicked() {
+                    list.request_focus();
+                }
+                let at = self.at == Some(i);
+                self.lend_keys(ui, id, &r, at && self.menu);
+                row(ui, i, &cells(line.y_range()), &r);
+                if at {
+                    show_at(ui, &list, &r);
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(key, seen.state.clamped_offset().y));
+        Shown { list: id, sorted }
+    }
+
+    /// The titles, and the lines between them to drag. After a click on a title the new order.
+    fn head(&mut self, ui: &Ui, id: Id, cells: Vec<Rect>) -> Option<Sorted> {
         let mut sorted = None;
-        for (i, c) in cells(head.y_range()).into_iter().enumerate() {
+        for (i, c) in cells.into_iter().enumerate() {
             if head_cell(ui, id.with(("head", i)), c, &self.cols[i], self.sorted) {
                 sorted = Some(self.sorted.clicked(self.cols[i].3));
             }
@@ -256,60 +291,47 @@ impl Table<'_> {
                 self.widths[i] = (self.widths[i] - by).clamp(44.0, 700.0);
             }
         }
-        ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, p.line));
-        ui.spacing_mut().item_spacing.y = 0.0;
+        sorted
+    }
 
-        let rest = ui.available_rect_before_wrap();
-        let list = ui.interact(rest, id, Sense::focusable_noninteractive());
-        list.widget_info(|| WidgetInfo::labeled(Role::Grid, true, self.name));
+    fn take_keys(&self, ui: &Ui, list: &Response) {
         // while a menu is open the arrows are for that, afterwards for the list again
-        let lent = id.with("lent to a menu");
-        if !egui::Popup::is_any_open(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(lent)).is_some() {
+        if !egui::Popup::is_any_open(ui.ctx()) && ui.data_mut(|d| d.remove_temp::<bool>(lent(list.id))).is_some() {
             list.request_focus();
         }
         if list.has_focus() {
             // the arrows belong to the list instead of leading to the next widget
             let keep = EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false };
-            ui.memory_mut(|m| m.set_focus_lock_filter(id, keep));
+            ui.memory_mut(|m| m.set_focus_lock_filter(list.id, keep));
             if self.at.is_none() {
-                ui.painter().rect_stroke(rest, 4.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+                ui.painter().rect_stroke(list.rect, 4.0, Stroke::new(1.0, pal(ui).accent), StrokeKind::Inside);
             }
         }
-        let mut area = egui::ScrollArea::vertical().id_salt(self.name).auto_shrink([false, false]);
-        let key = id.with("scrolled");
-        if let Some(at) = self.at.filter(|_| self.scroll || self.menu) {
-            let now = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
-            if let Some(y) = scroll_to(at, high, now, ui.available_height()) {
-                area = area.vertical_scroll_offset(y);
-            }
+    }
+
+    /// To the menu of this row, which opens after a right click or, when `asked` for, by itself.
+    fn lend_keys(&self, ui: &Ui, list: Id, row: &Response, asked: bool) {
+        if asked || self.main && row.secondary_clicked() {
+            ui.data_mut(|d| d.insert_temp(lent(list), true));
+            ui.memory_mut(|m| m.surrender_focus(list));
         }
-        let seen = area.show_rows(ui, high, self.rows, |ui, range| {
-            for i in range {
-                let (line, _) = ui.allocate_exact_size(vec2(whole, high), Sense::hover());
-                let r = ui.interact(line, id.with(i), Sense::CLICK);
-                if self.main && r.clicked() {
-                    list.request_focus();
-                }
-                let asked = self.menu && self.at == Some(i);
-                if asked || (self.main && r.secondary_clicked()) {
-                    ui.data_mut(|d| d.insert_temp(lent, true));
-                    ui.memory_mut(|m| m.surrender_focus(id));
-                }
-                if asked {
-                    egui_look::open_context_menu(&r);
-                }
-                row(ui, i, &cells(line.y_range()), &r);
-                if self.at == Some(i) {
-                    let row = r.id.accesskit_id();
-                    ui.ctx().accesskit_node_builder(id, |node| node.set_active_descendant(row));
-                    if list.has_focus() {
-                        ui.painter().rect_stroke(line, 4.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
-                    }
-                }
-            }
-        });
-        ui.data_mut(|d| d.insert_temp(key, seen.state.clamped_offset().y));
-        Shown { list: id, sorted }
+        if asked {
+            egui_look::open_context_menu(row);
+        }
+    }
+}
+
+/// Where it is kept that the list has lent the keys to a menu.
+fn lent(list: Id) -> Id {
+    list.with("lent to a menu")
+}
+
+/// The keys of the list are at this row.
+fn show_at(ui: &Ui, list: &Response, row: &Response) {
+    let id = row.id.accesskit_id();
+    ui.ctx().accesskit_node_builder(list.id, |node| node.set_active_descendant(id));
+    if list.has_focus() {
+        ui.painter().rect_stroke(row.rect, 4.0, Stroke::new(1.0, pal(ui).accent), StrokeKind::Inside);
     }
 }
 

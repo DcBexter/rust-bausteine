@@ -108,45 +108,8 @@ impl Rows<'_> {
         } else if cell.contains(at) {
             swatch(ui, at + vec2(8.0, 0.0), self.colors.get(n.ext as usize).map_or(p.weak, |&c| color(c)));
         }
-        let mut room = cell;
-        let (mark, below) = (self.session.mark(id), self.below(id, open));
-        if let Some(sum) = mark.map(|m| m.bytes).or(below.as_ref().map(|b| b.1)) {
-            // beside the name, but never in its place
-            let ink = if mark.is_some() { p.good } else { weak };
-            let g = ui.painter().layout_no_wrap(
-                format!("{} {}", icon::BROOM, bytes(sum)),
-                egui::FontId::proportional(crate::parts::body(ui) - 2.0),
-                ink,
-            );
-            let size = g.size() + vec2(step::M, 2.0);
-            if cell.right() - at.x > size.x + 60.0 {
-                let name = width(ui, name_of(tree, id)) + 28.0;
-                let x = (at.x + name).min(cell.right() - size.x - step::XS);
-                let pill = Rect::from_min_size(pos2(x, cell.center().y - size.y / 2.0), size);
-                room.max.x = pill.left() - step::XS;
-                match (mark, below) {
-                    (Some(mark), _) => {
-                        let b = ui.interact(pill, r.id.with("mark"), Sense::CLICK);
-                        b.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, format!("{}, {}", mark.text, bytes(mark.bytes)))
-                        });
-                        let fill = if b.hovered() { p.hover } else { p.card };
-                        let line = Stroke::new(1.0, if b.hovered() { p.good } else { p.line });
-                        clip.rect(pill, size.y / 2.0, fill, line, StrokeKind::Inside);
-                        if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&mark.text).clicked() {
-                            self.todo.push(Do::Ask(Action::Mark(mark.id)));
-                        }
-                    }
-                    // only a hint: a click opens the folder, as everywhere in the row
-                    (None, Some((text, _))) if ui.rect_contains_pointer(pill) => {
-                        r.clone().on_hover_text_at_pointer(text);
-                    }
-                    _ => {}
-                }
-                clip.galley(pill.center() - g.size() / 2.0, g, ink);
-            }
-        }
         let sign = self.sign_of(id);
+        let mut room = cell.with_max_x(self.badge(ui, r, cell, at, id, open));
         if sign.is_some() {
             room.max.x -= 20.0;
         }
@@ -161,12 +124,45 @@ impl Rows<'_> {
         }
     }
 
+    /// How much the program says can go of it or of what is in it: beside the name, but never in its place. Returns how
+    /// far the name may reach.
+    fn badge(&mut self, ui: &Ui, r: &Response, cell: Rect, at: Pos2, id: u32, open: bool) -> f32 {
+        let p = pal(ui);
+        let (mark, below) = (self.session.mark(id), self.below(id, open));
+        let Some(sum) = mark.map(|m| m.bytes).or(below.as_ref().map(|b| b.1)) else { return cell.right() };
+        let ink = if mark.is_some() { p.good } else { self.weak(ui, id) };
+        let font = egui::FontId::proportional(crate::parts::body(ui) - 2.0);
+        let g = ui.painter().layout_no_wrap(format!("{} {}", icon::BROOM, bytes(sum)), font, ink);
+        let size = g.size() + vec2(step::M, 2.0);
+        if cell.right() - at.x <= size.x + 60.0 {
+            return cell.right();
+        }
+        let name = width(ui, name_of(self.tree, id)) + 28.0;
+        let x = (at.x + name).min(cell.right() - size.x - step::XS);
+        let pill = Rect::from_min_size(pos2(x, cell.center().y - size.y / 2.0), size);
+        let clip = ui.painter().with_clip_rect(cell);
+        if let Some(mark) = mark {
+            let b = ui.interact(pill, r.id.with("mark"), Sense::CLICK);
+            b.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}, {}", mark.text, bytes(mark.bytes))));
+            let (fill, line) = if b.hovered() { (p.hover, p.good) } else { (p.card, p.line) };
+            clip.rect(pill, size.y / 2.0, fill, Stroke::new(1.0, line), StrokeKind::Inside);
+            if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&mark.text).clicked() {
+                self.todo.push(Do::Ask(Action::Mark(mark.id)));
+            }
+        } else if let Some((text, _)) = below.filter(|_| ui.rect_contains_pointer(pill)) {
+            // only a hint: a click opens the folder, as everywhere in the row
+            r.clone().on_hover_text_at_pointer(text);
+        }
+        clip.galley(pill.center() - g.size() / 2.0, g, ink);
+        pill.left() - step::XS
+    }
+
     /// A row of the tree.
     pub fn folder(&mut self, ui: &mut Ui, cells: &[Rect], r: &Response, id: u32, deep: u16, open: bool) {
         let (tree, chosen) = (self.tree, self.is_chosen(id));
         let n = tree.node(id);
         let whole = if n.parent == NONE { n.alloc } else { tree.node(n.parent).alloc };
-        let share = if whole == 0 { 0.0 } else { n.alloc as f64 / whole as f64 };
+        let share = n.alloc as f64 / whole.max(1) as f64;
         let has_kids = !tree.kids(id).is_empty();
         self.say(r, id, Some(share), open);
         r.ctx.accesskit_node_builder(r.id, |node| {
@@ -194,14 +190,7 @@ impl Rows<'_> {
             number(ui, *c, s, weak);
         }
         let on_arrow = has_kids && r.interact_pointer_pos().is_some_and(|m| (x..x + ARROW).contains(&m.x));
-        if r.clicked() && on_arrow {
-            self.todo.push(Do::Toggle(id));
-        } else if r.double_clicked() {
-            self.todo.push(if n.is_dir() { Do::Toggle(id) } else { Do::Open });
-        } else if r.clicked() {
-            self.todo.push(Do::Pick(id, ui.input(|i| i.modifiers)));
-        }
-        self.menu(r, id, false);
+        self.clicks(ui, r, id, on_arrow, false);
     }
 
     /// A row in the list of files or of duplicates.
@@ -219,15 +208,16 @@ impl Rows<'_> {
         for (c, s) in cells.iter().skip(2).zip([bytes(n.alloc), date(n.mtime), bytes(n.size)]) {
             number(ui, *c, s, weak);
         }
-        if r.double_clicked() {
-            self.todo.push(Do::Open);
+        self.clicks(ui, r, id, false, true);
+    }
+
+    fn clicks(&mut self, ui: &Ui, r: &Response, id: u32, on_arrow: bool, in_list: bool) {
+        let to_open = if self.tree.node(id).is_dir() { Do::Toggle(id) } else { Do::Open };
+        if r.clicked() && on_arrow || r.double_clicked() {
+            self.todo.push(to_open);
         } else if r.clicked() {
             self.todo.push(Do::Pick(id, ui.input(|i| i.modifiers)));
         }
-        self.menu(r, id, true);
-    }
-
-    fn menu(&mut self, r: &Response, id: u32, in_list: bool) {
         // a right click on something else chooses it first
         if r.secondary_clicked() && !self.is_chosen(id) {
             self.todo.push(Do::Pick(id, Modifiers::NONE));
