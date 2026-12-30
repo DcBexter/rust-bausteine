@@ -611,7 +611,8 @@ fn message(f: &mut Frame, all: Rect, m: &mut Message) {
     let more = lines.len() > room;
     let title = if more {
         let last = (m.top + room).min(lines.len());
-        format!("{}  {}–{last}/{}", m.title, m.top + 1, lines.len())
+        let place = format!("  {}–{last}/{}", m.top + 1, lines.len());
+        middle_out(m.title.clone(), width.saturating_sub(cells(&place))) + &place
     } else {
         m.title.clone()
     };

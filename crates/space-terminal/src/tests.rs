@@ -295,7 +295,6 @@ fn everything_that_stayed_can_be_read() {
     assert!(v.message.is_none() && v.show == Show::Dups);
 }
 
-/// The names of an ordinary folder, in the narrowest window people have.
 /// Of duplicates each has a reason of its own, as it names the copy that is missing.
 #[test]
 fn as_many_reasons_as_files_do_not_hold_it_up() {
@@ -308,8 +307,13 @@ fn as_many_reasons_as_files_do_not_hold_it_up() {
     let paths = lines.iter().filter(|l| l.0 == crate::Kind::Path).count();
     assert_eq!((lines.len(), paths), (1000, 666));
     assert_eq!(texts[999], "… und weitere: 49.334");
+    // in a narrow window the title gives way, not the count
+    v.message.as_mut().unwrap().title = "Nicht alles ließ sich löschen".into();
+    let p = picture_of(&mut v, 40, 12);
+    assert!(p.contains("1–9/1000 ") && p.contains("Nicht") && p.contains('…'), "{p}");
 }
 
+/// The names of an ordinary folder, in the narrowest window people have.
 #[test]
 fn nothing_is_cut_off_without_a_sign() {
     let mut b = Builder::new("X:");
