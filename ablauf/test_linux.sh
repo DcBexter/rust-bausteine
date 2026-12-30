@@ -1,12 +1,12 @@
 #!/bin/sh
 # sh ablauf/test_linux.sh unter Ubuntu mit docker, rpmbuild und Rust: baut ein Wegwerf-Programm wie rust-pakete.yml und
-# probiert seine Pakete aus, einmal ohne und einmal mit eigenem Paket fürs Terminal.
+# probiert seine Pakete aus, ohne und mit eigenem Paket fürs Terminal.
 set -eu
 ablauf=$(realpath "$(dirname "$0")")
 repo=$(dirname "$ablauf")
 # unter HOME, denn nur das sieht das Abbild
 ordner=$(mktemp -d "$HOME/test_linux.XXXXXX")
-trap 'rm -rf "$ordner"' EXIT
+trap 'wait; rm -rf "$ordner"' EXIT
 cd "$ordner"
 
 mkdir -p src/bin packaging
@@ -79,6 +79,8 @@ export NAME='Kleiner Test' PROGRAMM=kleiner-test VERSION=1.2.3 DEB_RECOMMENDS=xd
 sh "$ablauf/linux-bauen.sh"
 python3 "$ablauf/lizenzen.py" target/LIZENZEN.txt "$NAME"
 
+# Die Proben warten meist auf Paketserver, deshalb laufen alle zugleich, jede in ihrem Ordner. Was sie ausgeben, kommt am Ende.
+proben=''
 for terminal in '' kleiner-test-cli; do
   rm -rf dist
   TERMINAL=$terminal TERMINAL_DATEIEN='zusatz.txt usr/share/kleiner-test-cli' sh "$ablauf/linux.sh"
@@ -88,8 +90,21 @@ for terminal in '' kleiner-test-cli; do
   # dort sucht die Update-Funktion das Programm, wenn sie das kleine Archiv lädt
   if [ -n "$terminal" ]; then tar -tzf dist/Kleiner-Test-cli-Linux-x86_64.tar.gz | grep -x "bin/$terminal"; fi
   for image in debian:12 almalinux:9; do
-    IMAGE=$image TERMINAL=$terminal sh "$ablauf/linux-probe.sh"
+    probe=probe${terminal:+-$terminal}-${image%:*}
+    mkdir "$probe"
+    cp -R dist packaging "$probe"
+    (cd "$probe" && IMAGE=$image TERMINAL=$terminal sh "$ablauf/linux-probe.sh") > "$probe/ausgabe" 2>&1 &
+    proben="$proben $!=$probe"
   done
 done
 # ein anderer Name fürs Terminal: Das kleine Paket fände die Update-Funktion nicht
 if TERMINAL=anders sh "$ablauf/linux.sh" >/dev/null; then exit 1; fi
+
+gescheitert=''
+for probe in $proben; do
+  ergebnis=0
+  wait "${probe%%=*}" || ergebnis=$?
+  cat "${probe#*=}/ausgabe"
+  if [ $ergebnis != 0 ]; then gescheitert="$gescheitert ${probe#*=}"; fi
+done
+if [ -n "$gescheitert" ]; then echo "::error::Nicht bestanden:$gescheitert"; exit 1; fi
