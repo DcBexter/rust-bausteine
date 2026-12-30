@@ -2,20 +2,27 @@
 # „Rusty-Release-Ablauf“ installiert ist. So liegt ihr Schlüssel nur hier, als Secret ABLAUF_APP_KEY.
 # Neuen Schlüssel eintragen: https://github.com/DcBexter/rust-bausteine/settings/secrets/actions, danach diesen Ablauf von
 # Hand starten. Er läuft auch, wenn es nichts zu tun gibt, und schlägt fehl, wenn der Schlüssel nicht stimmt.
-# Sofort statt nach spätestens einer Viertelstunde: gh workflow run neuerungen.yml -R DcBexter/rust-bausteine
+# Zu jedem Release gleich mitstarten, der Lauf wartet dann auf dessen Branch:
+#   gh workflow run neuerungen.yml -R DcBexter/rust-bausteine -f repo=<Programm>
+# Der Zeitplan holt nur nach, was dabei vergessen wurde: GitHub lässt ihn oft stundenlang aus.
 name: Neuerungen mergen
 
 on:
   schedule:
     - cron: '4-59/15 * * * *'
   workflow_dispatch:
+    inputs:
+      repo:
+        description: Auf das laufende Release dieses Repos warten, etwa „platzwart“. Leer heißt nur nachsehen, was offen ist
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  # einer nach dem anderen, ein wartender genügt
-  group: neuerungen
+  # je Repo einer nach dem anderen, ein wartender genügt
+  group: neuerungen-${{ inputs.repo }}
 
 jobs:
   mergen:
@@ -23,8 +30,25 @@ jobs:
     # nur main, und nicht in Kopien dieses Repos
     if: github.ref == 'refs/heads/main' && github.repository == 'DcBexter/rust-bausteine'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
+      # vor dem Anmelden, denn das Token der App gilt nur eine Stunde
+      - name: Auf das Release warten
+        if: inputs.repo != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo }}
+        run: |
+          if ! [[ $REPO =~ ^[A-Za-z0-9._-]+$ ]]; then echo '::error::Nur der Name des Repos, ohne DcBexter/'; exit 1; fi
+          for _ in $(seq 180); do
+            tag=$(gh api "repos/$GITHUB_REPOSITORY_OWNER/$REPO/releases/latest" --jq .tag_name 2> /dev/null) || tag=''
+            if [ -n "$tag" ] && gh api "repos/$GITHUB_REPOSITORY_OWNER/$REPO/branches/neuerungen-$tag" > /dev/null 2>&1; then
+              echo "neuerungen-$tag ist da"
+              exit
+            fi
+            sleep 30
+          done
+          echo "::warning::In $REPO kam in 90 Minuten kein Branch mit Neuerungen"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
