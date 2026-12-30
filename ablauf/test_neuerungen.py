@@ -24,6 +24,9 @@ assert compose("2.0.1", [], old, new, lambda name: releases) == (
 # von der Bibliothek passt nichts: nur der Hinweis auf ihr Update
 updated = "## Neu in 2.0.1\n\n- Update der gemeinsamen Bausteine auf Version 0.1.11\n\n## New in 2.0.1\n\n- Update of the shared components to version 0.1.11\n\n"
 assert compose("2.0.1", [], old, new, lambda name: []) == updated
+# auch wenn die Bibliothek selbst nur den Füllsatz hat
+silent = {"tag_name": "v0.1.11", "body": compose("0.1.11", [], {}, {}, None)}
+assert compose("2.0.1", [], old, new, lambda name: [silent]) == updated
 # gar nichts zu sagen
 plain = "## Neu in 2.0.1\n\n- Kleine Verbesserungen im Hintergrund\n\n## New in 2.0.1\n\n- Small improvements behind the scenes\n\n"
 technical = {"tag_name": "v0.1.11", "body": "## Neu in 0.1.11\n- Neues Feld `special` in `Program`\n- CI schneller\n## New in 0.1.11\n- Crate split\n"}

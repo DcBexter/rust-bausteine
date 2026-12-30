@@ -54,7 +54,8 @@ def points_of(text):
 def for_people(text, used=frozenset()):
     """Nur die Punkte ohne Technisches und ohne die zu Crates, die das Programm nicht benutzt"""
     fitting = [point for point in points_of(text) if not marks(point) or marks(point) & {EVERYONE, *used}]
-    points = [MARK.sub("", point) for point in fitting]
+    # der Füllsatz einer Bibliothek sagt nichts, dafür gibt es `UPDATED`
+    points = [MARK.sub("", point) for point in fitting if point not in FALLBACK.values()]
     for point in points:
         if TECHNICAL.search(point):
             print(f"::notice::Zu technisch, nicht übernommen: {point.splitlines()[0]}")
