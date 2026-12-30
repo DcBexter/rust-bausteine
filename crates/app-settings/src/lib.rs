@@ -120,10 +120,23 @@ pub fn write(file: &Path, bytes: &[u8]) -> IoResult<()> {
     if unread().contains(&file) && file.try_exists().unwrap_or(true) {
         return Err(Error::other("the file could not be read before, so it is not replaced"));
     }
-    replace(&std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()), bytes)?;
+    replace(&behind_links(&file), bytes)?;
     // only now: after a save that failed, the one not read may come back, such as on a network drive
     unread().remove(&file);
     Ok(())
+}
+
+/// The file a link leads to, also when it is missing.
+fn behind_links(file: &Path) -> PathBuf {
+    std::fs::canonicalize(file).unwrap_or_else(|_| {
+        let mut file = file.to_path_buf();
+        // as many as Linux follows
+        for _ in 0..40 {
+            let Ok(to) = std::fs::read_link(&file) else { break };
+            file = file.parent().unwrap_or(&file).join(to);
+        }
+        file
+    })
 }
 
 fn replace(file: &Path, bytes: &[u8]) -> IoResult<()> {
@@ -414,6 +427,19 @@ mod tests {
         let (real, link) = (folder.path().join("real.json"), folder.path().join("settings.json"));
         fs::write(&real, "[1]").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
+        save(&link, &[2]).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(load::<Numbers>(&real).unwrap(), Some(vec![2]));
+    }
+
+    /// Such as a folder with all settings of a person, which is not filled yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_is_missing_stays_a_link_too() {
+        let folder = tempfile::tempdir().unwrap();
+        let (real, link) = (folder.path().join("all").join("real.json"), folder.path().join("settings.json"));
+        std::os::unix::fs::symlink("all/real.json", &link).unwrap();
+        assert!(matches!(load::<Numbers>(&link), Ok(None)));
         save(&link, &[2]).unwrap();
         assert!(link.is_symlink());
         assert_eq!(load::<Numbers>(&real).unwrap(), Some(vec![2]));
