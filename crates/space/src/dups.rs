@@ -1,5 +1,6 @@
 //! Finds files with the same content: first by size, then by their beginning, at last by all of it.
 
+use crate::background;
 use crate::search::Order;
 use crate::sys::{long_path, spinning};
 use crate::tree::{CLOUD, GONE, JUNCTION, LINK, Tree};
@@ -245,7 +246,7 @@ fn follow(tree: &Tree, groups: &mut [Group]) {
     }
 }
 
-/// Searching in a thread of its own.
+/// Searching in a thread of its own. `rx` is closed without an answer when the search broke off.
 pub struct Job {
     pub p: Arc<Progress>,
     pub rx: mpsc::Receiver<Vec<Group>>,
@@ -263,9 +264,8 @@ pub fn start(tree: Arc<Tree>, at_least: u64, wake: impl Fn() + Send + 'static) -
 /// As `start`, but compares only the files in the folder `within` and below it.
 pub fn start_in(tree: Arc<Tree>, within: u32, at_least: u64, wake: impl Fn() + Send + 'static) -> Job {
     let p = Arc::new(Progress::default());
-    let (tx, rx) = mpsc::channel();
-    let job = Job { p: p.clone(), rx };
-    std::thread::spawn(move || {
+    let progress = p.clone();
+    let work = move || {
         // a drive with a moving head reads one file after the other
         let threads = if spinning(&tree.path) { 1 } else { 0 };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
@@ -273,12 +273,11 @@ pub fn start_in(tree: Arc<Tree>, within: u32, at_least: u64, wake: impl Fn() + S
             let todo = same_size(&tree, within, at_least);
             // deleting in the meantime would have to copy the tree
             drop(tree);
-            find(todo, &p)
+            find(todo, &progress)
         };
-        let _ = tx.send(pool.map_or_else(|_| Vec::new(), |pool| pool.install(work)));
-        wake();
-    });
-    job
+        pool.map_or_else(|_| Vec::new(), |pool| pool.install(work))
+    };
+    Job { p, rx: background::run(work, wake) }
 }
 
 fn same_size(tree: &Tree, within: u32, at_least: u64) -> Vec<(u64, Vec<File>)> {

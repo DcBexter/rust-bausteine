@@ -1,11 +1,11 @@
 //! What a view works on: reads, searches for duplicates and deletes by way of the program, and keeps the tree right
 //! without reading everything again. `space-window` and `space-terminal` show the same session in their own way.
 
-use crate::scan::{self, Drive, Found};
+use crate::scan::{self, Drive, Found, What};
 use crate::search::Order;
 use crate::text::{bytes, count, t};
 use crate::tree::{CLOUD, GONE, JUNCTION, Taken, Tree};
-use crate::{dups, sys};
+use crate::{background, dups, sys};
 use files::Way;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -146,7 +146,7 @@ pub enum News {
     Read,
     /// The tree is the same, but some entries are `GONE`, new or have another size.
     Changed,
-    /// This could not be read. Title and reason.
+    /// This could not be read or done. Title and reason.
     Failed(String, String),
     Dups,
     /// [`Session::question`] waits for an answer. An empty list of `ids` only wants to be read.
@@ -399,6 +399,10 @@ impl Session {
 
     /// Reads a drive or folder. What was there before stays until this is done. Not while something is being deleted.
     pub fn read(&mut self, path: &Path) {
+        self.begin(path, What::Whole);
+    }
+
+    fn begin(&mut self, path: &Path, what: What) {
         if self.changes_files() {
             return;
         }
@@ -409,7 +413,7 @@ impl Session {
         }
         // what was read first may be a link by now, and what must stay is only recognized without links
         let path = path.to_str().map_or_else(|| path.into(), scan::plain);
-        self.job = Some((scan::start(path, true, self.waker()), None));
+        self.job = Some((scan::begin(path, what, self.waker()), None));
     }
 
     /// Reads this folder of the tree again, or everything when it is the root. Several one after the other are queued.
@@ -444,7 +448,7 @@ impl Session {
         });
         match nearest {
             Some(id) => self.read_again(id),
-            None => self.read(if path.is_file() { path.parent().unwrap_or(path) } else { path }),
+            None => self.begin(path, What::Around),
         }
         // reading forgets what was wanted before
         self.wanted = Some(path.into());
@@ -477,7 +481,7 @@ impl Session {
         let Some(tree) = self.tree.as_ref().filter(|_| self.job.is_none()) else { return };
         while let Some(id) = self.again.pop() {
             if !tree.node(id).is(GONE) {
-                self.job = Some((scan::start(tree.path_of(id), false, self.waker()), Some(id)));
+                self.job = Some((scan::begin(tree.path_of(id), What::Again, self.waker()), Some(id)));
                 return;
             }
         }
@@ -622,16 +626,9 @@ impl Session {
     /// Prepares the question whether these may go. `News::Asked` tells when it is there.
     pub fn ask(&mut self, ids: Vec<u32>, way: Way) {
         let Some(tree) = self.tree.clone().filter(|_| !self.is_busy() && !ids.is_empty()) else { return };
-        let (stays, known, wake) = (self.stays.clone(), self.known.clone(), self.waker());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let question = question(&tree, ids, way, &stays, &known);
-            // before anyone hears of it: they want to change the tree
-            drop(tree);
-            let _ = tx.send(question);
-            wake();
-        });
-        self.asking = Some(rx);
+        let (stays, known) = (self.stays.clone(), self.known.clone());
+        // the tree is let go before anyone hears of the question: they want to change it
+        self.asking = Some(background::run(move || question(&tree, ids, way, &stays, &known), self.waker()));
     }
 
     pub fn question(&self) -> Option<&Question> {
@@ -730,12 +727,7 @@ impl Session {
         let Some(restore) = self.restore.clone().filter(|_| self.can_undo()) else { return };
         let Some(last) = self.binned.pop() else { return };
         let paths: Vec<PathBuf> = last.entries.iter().map(|e| e.1.clone()).collect();
-        let ((tx, rx), wake) = (mpsc::channel(), self.waker());
-        std::thread::spawn(move || {
-            let _ = tx.send(restore(&paths));
-            wake();
-        });
-        self.back = Some((rx, last));
+        self.back = Some((background::run(move || restore(&paths), self.waker()), last));
     }
 
     fn apply_restored(&mut self, last: Binned, done: Restored) {
@@ -795,37 +787,48 @@ impl Session {
             Some(Err(mpsc::TryRecvError::Disconnected)) => self.drives_rx = None,
             _ => {}
         }
-        if let Some(read) = self.job.as_ref().and_then(|(job, _)| job.rx.try_recv().ok())
-            && let Some((job, into)) = self.job.take()
-        {
+        if let Some((read, (job, into))) = answer_of(&mut self.job, |job| &job.0.rx) {
+            let read = read.unwrap_or_else(|| (Err(broke_off().into()), job.since.elapsed()));
             self.has_read(job, into, read);
         }
-        if let Some(q) = self.asking.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            (self.asking, self.question) = (None, Some(q));
-            self.news.push(News::Asked);
-        }
-        if let Some((g, folder)) = self.dups.as_ref().and_then(|(job, folder)| Some((job.rx.try_recv().ok()?, *folder)))
-        {
-            (self.dups, self.searched) = (None, folder);
-            self.found_dups(g);
-        }
-        match self.back.as_ref().map(|(rx, _)| rx.try_recv()) {
-            None | Some(Err(mpsc::TryRecvError::Empty)) => {}
-            Some(done) => {
-                if let Some((_, last)) = self.back.take() {
-                    self.changes.push(Change::Restored(last, done.unwrap_or_default()));
-                }
+        match answer_of(&mut self.asking, |rx| rx) {
+            None => {}
+            Some((Some(q), _)) => {
+                self.question = Some(q);
+                self.news.push(News::Asked);
             }
+            // nothing is deleted without having asked what must stay
+            Some((None, _)) => {
+                self.failed(t("Das Löschen lässt sich nicht vorbereiten", "Deleting cannot be prepared"))
+            }
+        }
+        match answer_of(&mut self.dups, |dups| &dups.0.rx) {
+            None => {}
+            Some((Some(groups), (_, folder))) => {
+                self.searched = folder;
+                self.found_dups(groups);
+            }
+            Some((None, _)) => {
+                self.failed(t("Die Suche nach Duplikaten ist gescheitert", "The search for duplicates failed"));
+            }
+        }
+        if let Some((done, (_, last))) = answer_of(&mut self.back, |back| &back.0) {
+            self.changes.push(Change::Restored(last, done.unwrap_or_default()));
         }
         self.apply();
         std::mem::take(&mut self.news)
+    }
+
+    /// Something in the background broke off.
+    fn failed(&mut self, what: &str) {
+        self.news.push(News::Failed(what.into(), broke_off().into()));
     }
 
     fn has_read(&mut self, job: scan::Job, into: Option<u32>, (read, took): scan::Read) {
         match (read, into) {
             (Ok(found), None) => return self.found(found, took),
             (Ok(found), Some(id)) => self.changes.push(Change::Replace(id, found.tree)),
-            (Err(_), Some(id)) if job.path.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) => {
+            (Err(_), Some(id)) if job.missing.load(Relaxed) => {
                 self.changes.push(Change::Remove(id));
             }
             (Err(_), Some(_)) if self.quiet => {}
@@ -889,6 +892,21 @@ impl Drop for Session {
         self.stop();
         self.stop_dups();
     }
+}
+
+/// When what runs in the background has ended: its answer, or `None` when it broke off without one. Either way nobody
+/// waits for it any more, and what stood in `waits` comes along.
+fn answer_of<W, T>(waits: &mut Option<W>, rx: impl Fn(&W) -> &mpsc::Receiver<T>) -> Option<(Option<T>, W)> {
+    let answer = match rx(waits.as_ref()?).try_recv() {
+        Ok(answer) => Some(answer),
+        Err(mpsc::TryRecvError::Disconnected) => None,
+        Err(mpsc::TryRecvError::Empty) => return None,
+    };
+    waits.take().map(|was| (answer, was))
+}
+
+fn broke_off() -> &'static str {
+    t("Ein Fehler im Programm. Bitte noch einmal versuchen.", "An error in the program. Please try again.")
 }
 
 fn cannot_be_read() -> &'static str {
@@ -1446,5 +1464,50 @@ mod tests {
         settle(&mut s);
         let q = s.question().unwrap();
         assert_eq!((&q.ids[..], q.stays.len()), (&[1][..], 1));
+    }
+
+    /// What runs in the background may break off: the rule of the program is foreign code, and so is what it calls. Then
+    /// that is said, and the session does not wait for it any more.
+    #[test]
+    fn a_thread_that_dies_is_not_waited_for() {
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake = woken.clone();
+        let mut s =
+            Session::new(Arc::new(|_: &Tree, _: &[u32]| panic!("on purpose")), move || wake.store(true, Relaxed));
+        s.invent(Vec::new(), sample(), Duration::ZERO);
+        s.read(Path::new(TOP));
+        s.news();
+        s.ask(vec![2], Way::Bin);
+        // a view sleeps until it is woken
+        let since = Instant::now();
+        while !woken.load(Relaxed) {
+            assert!(since.elapsed().as_secs() < 20, "nobody was woken");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(s.news()[..], [News::Failed(..)]) && !s.is_waiting() && s.question().is_none());
+
+        s.dups = Some((dups::Job { p: Default::default(), rx: mpsc::channel().1 }, 0));
+        assert!(matches!(s.news()[..], [News::Failed(..)]) && !s.is_waiting());
+
+        for into in [None, Some(1)] {
+            let mut job = scan::start(on_top("gibt es nicht"), false, || {});
+            job.rx = mpsc::channel().1;
+            s.job = Some((job, into));
+            assert!(matches!(s.news()[..], [News::Failed(..)]) && !s.is_waiting());
+        }
+        assert!(s.tree().is_some());
+    }
+
+    /// A program names a file, and nothing was read before.
+    #[test]
+    fn going_to_a_file_reads_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = scan::tidy(dir.path().to_str().unwrap());
+        write(dir.join("a/x"), 9_000);
+        let mut s = session("");
+        s.go_to(&dir.join("a/x"));
+        let news = settle(&mut s);
+        assert_eq!(s.tree().unwrap().path, dir.join("a"));
+        assert!(news.iter().any(|n| matches!(n, News::Found(id) if s.tree().unwrap().name(*id) == "x")));
     }
 }

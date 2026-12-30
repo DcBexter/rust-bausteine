@@ -1,15 +1,14 @@
 //! Reads a drive or folder. Folder by folder (`walk`), only whole NTFS drives with NVMe or a moving head come from their
 //! file table (`mft`), and that only when the program has administrator rights already. It never asks for them.
 
-use crate::sys;
 #[cfg(target_os = "linux")]
 pub use crate::sys::{Mount, mounts};
 pub use crate::sys::{is_admin, is_drive, long_path, plain, space, tidy};
 use crate::tree::Tree;
+use crate::{background, sys};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -74,41 +73,60 @@ pub struct Job {
     pub path: PathBuf,
     pub p: Arc<Progress>,
     pub since: Instant,
+    /// Closed without an answer when reading broke off.
     pub rx: mpsc::Receiver<Read>,
+    /// It failed because there is nothing at `path` any more.
+    pub(crate) missing: Arc<AtomicBool>,
+}
+
+/// What `begin` reads.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum What {
+    /// A folder of a tree that is there already. The folders are always enough for it, and it keeps its path.
+    Again,
+    /// As a person names it: the file table may be used, and links on the way are followed first.
+    Whole,
+    /// The same, and when it is a file, the folder it is in.
+    Around,
 }
 
 /// `whole`: the file table may be used, and links on the way to `path` are followed first. For a folder of a tree that is read
 /// again the folders are always enough, and it keeps its path.
 /// `wake` is called when it is over.
 pub fn start(path: PathBuf, whole: bool, wake: impl Fn() + Send + 'static) -> Job {
-    let (p, since) = (Arc::new(Progress::default()), Instant::now());
-    let (tx, rx) = mpsc::channel();
-    let job = Job { path: path.clone(), p: p.clone(), since, rx };
-    std::thread::spawn(move || {
+    begin(path, if whole { What::Whole } else { What::Again }, wake)
+}
+
+pub(crate) fn begin(path: PathBuf, what: What, wake: impl Fn() + Send + 'static) -> Job {
+    let (p, since, missing) = (Arc::new(Progress::default()), Instant::now(), Arc::new(AtomicBool::new(false)));
+    let (at, progress, is_missing) = (path.clone(), p.clone(), missing.clone());
+    let work = move || {
         // here and not before: a network drive that is gone answers only after a long time
-        let path = path.to_str().filter(|_| whole).map(tidy).unwrap_or(path);
-        let r = scan(&path, whole && is_admin(), &p);
-        let _ = tx.send((r, since.elapsed()));
-        wake();
-    });
-    job
+        let whole = what != What::Again;
+        let around = at.parent().filter(|_| what == What::Around && at.is_file());
+        let at = around.unwrap_or(&at);
+        let at = at.to_str().filter(|_| whole).map_or_else(|| at.into(), tidy);
+        let read = scan(&at, whole && is_admin(), &progress);
+        if read.is_err() && at.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            is_missing.store(true, Relaxed);
+        }
+        (read, since.elapsed())
+    };
+    Job { path, p, since, rx: background::run(work, wake), missing }
 }
 
 /// Lists the drives in a thread of its own: at once those at this computer, then again with each on the network that
 /// answers. Of those `known` before none vanishes while its answer can still come.
 pub fn drives(known: &[Drive], wake: impl Fn() + Send + 'static) -> mpsc::Receiver<Vec<Drive>> {
-    let (tx, rx) = mpsc::channel();
     let known = known.to_vec();
-    std::thread::spawn(move || {
+    let work = move |tx: mpsc::Sender<_>, wake: &dyn Fn()| {
         add_far(sys::near_drives(), sys::far_drives(), &known, Duration::from_secs(10), |all| {
             let _ = tx.send(all);
             wake();
         });
-        drop(tx);
-        // whoever asks whether that was all is told so
-        wake();
-    });
-    rx
+    };
+    // it is called once more at the end: whoever asks whether that was all is told so
+    background::several(work, wake)
 }
 
 /// `far` gives for each drive on the network its path and the question about it. They come last, always in this order.
