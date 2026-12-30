@@ -1,3 +1,15 @@
+## Neu in 0.5.1
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.5.1
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Neuerungen: Programme übernehmen nur noch Punkte zu den Crates, die sie benutzen. Passt keiner, steht dort nur, dass die Bausteine aktualisiert sind. Dafür steht hinter jedem Punkt eine Angabe wie `<!-- space -->`, siehe `ablauf/README.md`.
+
 ## Neu in 0.5.0
 
 - **Setup für alle Benutzer (Windows):** Es fragt nicht mehr nach dem Ordner, das Programm kommt immer in den Programmordner von Windows. Bestehende Installationen bleiben, wo sie sind. Wer nur für das eigene Konto installiert, wählt den Ordner weiter selbst.
