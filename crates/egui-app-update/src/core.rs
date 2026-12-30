@@ -520,7 +520,7 @@ fn install_by_setup(
 fn run_setup(setup: &Path, data: &[u8], args: &[&str]) -> io::Result<Option<i32>> {
     std::fs::write(setup, data)?;
     let held = hold(setup, data)?;
-    let setup = real_path(&held).unwrap_or_else(|| setup.into());
+    let setup = real_path(&held, setup)?;
     let mut code = None;
     again(|| {
         code = Command::new(&setup).args(args).status()?.code();
@@ -552,10 +552,10 @@ fn hold(file: &Path, content: &[u8]) -> io::Result<std::fs::File> {
     if found == content { Ok(held) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the setup was changed")) }
 }
 
-/// Where an open file is, without links on the way: its folders stay in place while it is open, a link does not. None
-/// where Windows has no such name, as on some drives in memory.
+/// Where an open file is, without links on the way: its folders stay in place while it is open, a link does not. Some
+/// drives in memory have no such name; there it is the path it was opened by.
 #[cfg(windows)]
-fn real_path(file: &std::fs::File) -> Option<PathBuf> {
+fn real_path(file: &std::fs::File, opened: &Path) -> io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_OPENED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
     // the longest path there is
@@ -565,31 +565,40 @@ fn real_path(file: &std::fs::File) -> Option<PathBuf> {
         let flags = FILE_NAME_OPENED | VOLUME_NAME_DOS;
         GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, flags)
     };
-    let path = path.get(..length as usize).filter(|path| !path.is_empty())?;
-    Some(without_prefix(std::ffi::OsString::from_wide(path).into()))
+    match path.get(..length as usize) {
+        None | Some([]) => without_prefix(opened),
+        Some(path) => without_prefix(std::ffi::OsString::from_wide(path).as_ref()),
+    }
 }
 
 #[cfg(unix)]
-fn real_path(_: &std::fs::File) -> Option<PathBuf> {
-    None
+fn real_path(_: &std::fs::File, opened: &Path) -> io::Result<PathBuf> {
+    Ok(opened.into())
 }
 
-/// `\\?\C:\…` as `C:\…`, which every program understands. Only a longer one needs it.
+/// `\\?\C:\…` as `C:\…`, which every program understands. An error if that is another path or none: too long, or with
+/// something in it that Windows leaves out or reads differently without the prefix, such as a dot at the end of a folder.
+/// Keeping the prefix would not help, as a program sees its own path without it.
 #[cfg(windows)]
-fn without_prefix(path: PathBuf) -> PathBuf {
+fn without_prefix(path: &Path) -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Prefix};
     const LONGEST: usize = 259;
-    let Some(Component::Prefix(prefix)) = path.components().next() else { return path };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    };
     let mut plain = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => std::ffi::OsString::from(format!("{}:", drive as char)),
-        Prefix::VerbatimUNC(server, share) => {
-            [r"\\".as_ref(), server, r"\".as_ref(), share].into_iter().collect::<std::ffi::OsString>()
-        }
-        _ => return path,
+        Prefix::Disk(_) | Prefix::UNC(..) => prefix.as_os_str().to_owned(),
+        Prefix::VerbatimDisk(drive) => format!("{}:", drive as char).into(),
+        Prefix::VerbatimUNC(server, share) => [r"\\".as_ref(), server, r"\".as_ref(), share].into_iter().collect(),
+        _ => return Err(io::ErrorKind::InvalidFilename.into()),
     };
     plain.push(path.components().skip(1).collect::<PathBuf>());
-    if plain.encode_wide().count() > LONGEST { path } else { plain.into() }
+    // compared as text, as two paths are also equal where only a dot or a slash differs
+    if plain.encode_wide().count() > LONGEST || std::path::absolute(&plain)?.as_os_str() != plain {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    }
+    Ok(plain.into())
 }
 
 fn setup_args(for_all: bool, unseen: bool) -> Vec<&'static str> {
@@ -1252,18 +1261,57 @@ mod tests {
         );
     }
 
+    /// Without the prefix Windows leaves out the dot, and with it the setup sees its own path without the dot.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_no_program_can_name_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let cmd = std::fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        let deep = "0123456789abcdefghi\\".repeat(14);
+        for name in ["x.", deep.trim_end_matches('\\')] {
+            let raw = |name: &str| PathBuf::from(format!(r"\\?\{}\{name}\own", folder.path().display()));
+            let (own, beside) = (raw(name), raw(name.trim_end_matches('.')));
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::create_dir_all(&beside).unwrap();
+            std::fs::write(beside.join("Setup.exe"), &cmd).unwrap();
+            let started = run_setup(&own.join("Setup.exe"), &cmd, &["/c", "exit", "7"]);
+            assert_eq!(started.unwrap_err().kind(), io::ErrorKind::InvalidFilename, "{name}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_path_is_as_every_program_knows_it() {
-        let long = format!(r"\\?\C:\{}", "folder\\".repeat(40));
         for (path, want) in [
-            (r"\\?\C:\Temp\Größe\Setup.exe", r"C:\Temp\Größe\Setup.exe"),
+            (r"\\?\C:\Temp\Größe 1.2\Setup.exe", r"C:\Temp\Größe 1.2\Setup.exe"),
+            (r"\\?\C:\Users\LONGNA~1\.tmp\Setup.exe", r"C:\Users\LONGNA~1\.tmp\Setup.exe"),
             (r"\\?\UNC\server\share\a\Setup.exe", r"\\server\share\a\Setup.exe"),
-            (r"\\?\Volume{1}\Setup.exe", r"\\?\Volume{1}\Setup.exe"),
+            (r"\\server\share\a\Setup.exe", r"\\server\share\a\Setup.exe"),
             (r"C:\Setup.exe", r"C:\Setup.exe"),
-            (&long, &long),
         ] {
-            assert_eq!(without_prefix(path.into()).as_os_str(), want);
+            assert_eq!(without_prefix(path.as_ref()).unwrap().as_os_str(), want);
+        }
+        // 259 characters are the most
+        let long = |last: usize| format!(r"\\?\C:\{}{}", r"folder\".repeat(35), "a".repeat(last));
+        assert_eq!(without_prefix(long(11).as_ref()).unwrap().as_os_str().len(), 259);
+        for path in [
+            &long(12),
+            r"\\?\C:\Temp\x.\Setup.exe",
+            r"\\?\UNC\server\share\x.\Setup.exe",
+            r"\\?\C:\Temp\Setup.exe.",
+            r"\\?\C:\Temp\Setup.exe ",
+            r"\\?\C:\Temp\..\Setup.exe",
+            r"\\?\C:\Temp\.\Setup.exe",
+            r"\\?\C:\Temp\a/Setup.exe",
+            r"\\?\C:\NUL",
+            r"\\?\Volume{1}\Setup.exe",
+            r"Temp\Setup.exe",
+        ] {
+            assert_eq!(
+                without_prefix(path.as_ref()).map_err(|error| error.kind()),
+                Err(io::ErrorKind::InvalidFilename),
+                "{path}"
+            );
         }
     }
 
