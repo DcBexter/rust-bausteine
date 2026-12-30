@@ -237,7 +237,6 @@ impl Updater {
         }
         let Some(window) = self.window.take() else { return event };
         let deaf = self.is_deaf(ctx);
-        let title = self.title(&window, settings);
         let mut stay = true;
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
         let response = modal.show(ctx, |ui| {
@@ -245,7 +244,8 @@ impl Updater {
             egui_look::modal_keyboard(ui);
             // egui gives the role of a dialog to the `Ui` around this one, and no name
             if let Some(dialog) = ui.stack().iter().find(|stack| stack.kind() == Some(egui::UiKind::Modal)) {
-                ctx.accesskit_node_builder(dialog.unique_id, |node| node.set_label(title.as_str()));
+                let title = self.title(&window, settings);
+                ctx.accesskit_node_builder(dialog.unique_id, |node| node.set_label(title));
             }
             let space = ctx.content_rect().size() - vec2(80.0, 80.0);
             // room for the same text where the program writes larger than egui does by itself
@@ -264,7 +264,7 @@ impl Updater {
                 // and the next Enter installs a version
                 let failed = matches!(window, Window::News(Err(_)));
                 let own = egui::IdSalt::new((std::mem::discriminant(&window), failed, &settings.found));
-                let content = |ui: &mut egui::Ui| self.content(ui, &window, &title, logo, height, settings, &mut event);
+                let content = |ui: &mut egui::Ui| self.content(ui, &window, logo, height, settings, &mut event);
                 stay = ui.push_id(own, content).inner;
                 self.scroll_to_reached(ui);
                 if let Some(id) = self.reached.filter(|_| deaf) {
@@ -327,18 +327,16 @@ impl Updater {
     }
 
     /// What stands in the window. `false` closes it.
-    #[expect(clippy::too_many_arguments, reason = "all of `show`")]
     fn content(
         &mut self,
         ui: &mut egui::Ui,
         window: &Window,
-        title: &str,
         logo: egui::TextureId,
         height: f32,
         settings: &mut Settings,
         event: &mut Option<Event>,
     ) -> bool {
-        let program = self.program;
+        let (program, title) = (self.program, &self.title(window, settings));
         match window {
             Window::About => self.about(ui, logo, height, settings, event),
             Window::Newer => self.newer_window(ui, title, height, settings, event),
