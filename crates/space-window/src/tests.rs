@@ -982,6 +982,39 @@ fn what_goes_on_is_named_and_drawn_calmly() {
     drop(go);
 }
 
+/// Work on another thread may end without an answer. That is said, and the page goes on.
+#[test]
+fn a_crash_in_the_background_is_no_endless_wait() {
+    let mut rig = shown(sample(), vec2(1000.0, 700.0));
+    let ctx = rig.ctx.clone();
+    rig.state_mut().view.tab = Tab::Files;
+    until(&mut rig, |v| v.files.hits.found == 43);
+    rig.state_mut().view.files.rx = Some(background(&ctx, || panic!("on purpose")));
+    until(&mut rig, |v| v.message.is_some());
+    assert!(rig.state().view.files.rx.is_none());
+    rig.get_by_label_contains("Die Suche ist abgebrochen");
+    key(&mut rig, Modifiers::NONE, Key::Enter);
+    // typed again it works
+    rig.state_mut().view.files.stale = true;
+    until(&mut rig, |v| v.files.hits.found == 43);
+
+    // the picture of another size crashes: it is not tried for ever, and that of this size comes
+    let size = rig.state().view.tiles.shown.size;
+    let other = Shown { size: [9, 9], ..rig.state().view.tiles.shown.clone() };
+    rig.state_mut().view.tiles.rx = Some((background(&ctx, || panic!("on purpose")), other));
+    until(&mut rig, |v| v.tiles.shown.size != size || v.tiles.tex.is_none());
+    until(&mut rig, |v| v.tiles.shown.size == size && v.tiles.tex.is_some());
+
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (ctx, seen) = (Context::default(), woken.clone());
+    ctx.set_request_repaint_callback(move |_| seen.store(true, std::sync::atomic::Ordering::Relaxed));
+    assert!(background(&ctx, || -> u8 { panic!("on purpose") }).recv().is_err());
+    let since = Instant::now();
+    while !woken.load(std::sync::atomic::Ordering::Relaxed) {
+        assert!(since.elapsed().as_secs() < 5, "nobody wakes the window");
+    }
+}
+
 /// Esc is the button "Cancel" in sight, and nothing else.
 #[test]
 fn escape_cancels() {

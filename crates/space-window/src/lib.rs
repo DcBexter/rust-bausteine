@@ -34,7 +34,7 @@ use space::tree::{DIR, GONE, NONE, Tree};
 use space::{Action, News, Session, Stays, Way};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, TryRecvError};
 
 /// More rows than anyone scrolls through; the search finds the others.
 pub(crate) const MOST_ROWS: usize = 100_000;
@@ -228,12 +228,22 @@ pub(crate) fn color([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// Wakes the window when it goes, also when the thread it is on crashes.
+struct Wake(Context);
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
+}
+
 /// Runs `work` on a thread of its own and wakes the window when it is done.
 fn background<T: Send + 'static>(ctx: &Context, work: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
-    let ((tx, rx), ctx) = (mpsc::channel(), ctx.clone());
+    let ((tx, rx), wake) = (mpsc::channel(), Wake(ctx.clone()));
     std::thread::spawn(move || {
+        // the last one here goes first: whoever is woken finds the end of the channel
+        let (_wake, tx) = (wake, tx);
         let _ = tx.send(work());
-        ctx.request_repaint();
     });
     rx
 }
@@ -414,13 +424,23 @@ impl View {
                 }
             }
         }
-        if let Some(hits) = self.files.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.files.rx = None;
-            // after something was deleted the list may still name what is gone
-            if !self.files.stale {
-                self.files.hits = hits;
-                self.only_seen();
-            }
+        let Some(hits) =
+            self.files.rx.as_ref().map(|rx| rx.try_recv()).filter(|hits| *hits != Err(TryRecvError::Empty))
+        else {
+            return;
+        };
+        self.files.rx = None;
+        if hits.is_err() {
+            let why = t(
+                "Das ist ein Fehler im Programm. Bitte noch einmal suchen.",
+                "This is a fault in the program. Please search again.",
+            );
+            self.tell(t("Die Suche ist abgebrochen", "The search has stopped"), vec![why.into()], true);
+        }
+        // after something was deleted the list may still name what is gone
+        if !self.files.stale {
+            self.files.hits = hits.unwrap_or_default();
+            self.only_seen();
         }
     }
 
@@ -618,7 +638,12 @@ impl View {
     /// The picture of the tiles for so many pixels. It is made on another thread; until then the last one is shown.
     fn make_map(&mut self, ctx: &Context, size: [usize; 2], scale: f32, dark: bool) {
         let Some(tree) = self.session.tree().cloned() else { return };
-        if let Some(mut map) = self.tiles.rx.as_ref().and_then(|(rx, _)| rx.try_recv().ok())
+        let map = self.tiles.rx.as_ref().map(|(rx, _)| rx.try_recv());
+        if matches!(map, Some(Err(TryRecvError::Disconnected))) {
+            // drawing it has crashed: rather none than one that never comes, and not the same again
+            let shown = self.tiles.rx.take().map(|(_, shown)| shown).unwrap_or_default();
+            self.tiles = Tiles { root: self.tiles.root, shown, ..Default::default() };
+        } else if let Some(Ok(mut map)) = map
             && let Some((_, shown)) = self.tiles.rx.take()
             // the tree may have changed meanwhile, and what is gone must not be clicked
             && shown.version == self.version
