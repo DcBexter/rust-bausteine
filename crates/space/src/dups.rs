@@ -231,8 +231,9 @@ impl Known {
                 groups.reverse();
             }
         } else {
-            groups.iter_mut().for_each(|g| g.ids.sort_unstable_by(|&a, &b| order.compare(tree, a, b)));
-            groups.par_sort_unstable_by(|a, b| order.compare(tree, a.ids[0], b.ids[0]));
+            let compare = order.comparer(tree);
+            groups.par_iter_mut().for_each(|g| g.ids.sort_unstable_by(|&a, &b| compare(a, b)));
+            groups.par_sort_unstable_by(|a, b| compare(a.ids[0], b.ids[0]));
         }
     }
 }
@@ -575,6 +576,29 @@ mod tests {
             known.sort(&tree);
             let now: Vec<u32> = known.shown.iter().flatten().flat_map(|g| g.ids.clone()).collect();
             assert_eq!(now, wanted, "{by:?} {up}");
+        }
+    }
+
+    /// The groups by the folder of their first file, those in the same one by name.
+    #[test]
+    fn groups_are_sorted_by_folders() {
+        use crate::search::By;
+        let mut b = Builder::new("X:");
+        let c = b.add(0, "c", Kind::Folder, 0);
+        let deep = b.add(c, "a", Kind::Folder, 0);
+        let d = b.add(0, "D", Kind::Folder, 0);
+        let ids = [(d, "x"), (deep, "z"), (c, "y"), (0, "q"), (c, "b"), (d, "a")];
+        let ids = ids.map(|(dir, name)| b.add(dir, name, Kind::File(5), 0));
+        let tree = b.build();
+        let names = |known: &Known| -> Vec<String> {
+            known.shown.iter().flatten().flat_map(|g| g.ids.iter().map(|&i| tree.name(i).into())).collect()
+        };
+        let groups = ids.chunks(2).map(|ids| Group { size: 5, ids: ids.to_vec() }).collect();
+        let mut known = Known { shown: Some(groups), ..Default::default() };
+        for (up, wanted) in [(true, ["q", "y", "b", "a", "z", "x"]), (false, ["a", "b", "x", "z", "y", "q"])] {
+            known.order = Order { by: By::Folder, up };
+            known.sort(&tree);
+            assert_eq!(names(&known), wanted, "{up}");
         }
     }
 
