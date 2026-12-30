@@ -323,7 +323,7 @@ impl Tree {
     }
 
     /// The entries with these paths, `None` for those that are not (or no longer) in the tree. Windows does not tell
-    /// large and small letters apart, so neither does this there.
+    /// large and small letters apart, so neither does this there, unless there is a name that is the same altogether.
     pub fn find(&self, paths: &[PathBuf]) -> Vec<Option<u32>> {
         // each folder on the way is only searched once, however many paths lead through it
         let mut names: HashMap<u32, HashMap<Cow<'_, [u8]>, u32>> = HashMap::new();
@@ -343,9 +343,17 @@ impl Tree {
             let mut rest = rest.filter(|part| *part != Component::RootDir);
             rest.try_fold(self.root, |dir, part| {
                 let list = names.entry(dir).or_insert_with(|| {
-                    self.kids(dir).iter().map(|&k| (Cow::Owned(fold(self.name_bytes(k))), k)).collect()
+                    let mut list: HashMap<_, _> =
+                        self.kids(dir).iter().map(|&k| (Cow::Borrowed(self.name_bytes(k)), k)).collect();
+                    if cfg!(windows) {
+                        for &k in self.kids(dir) {
+                            list.entry(Cow::Owned(fold(self.name_bytes(k)))).or_insert(k);
+                        }
+                    }
+                    list
                 });
-                list.get(&*fold(part.as_os_str().as_encoded_bytes())).copied()
+                let name = part.as_os_str().as_encoded_bytes();
+                list.get(name).or_else(|| list.get(&*fold(name))).copied()
             })
         };
         paths.iter().map(&mut one).collect()
@@ -802,6 +810,16 @@ pub(crate) mod tests {
         assert_eq!((txt.alloc, txt.files), (15, 2));
         assert_eq!(t.files().count(), 3);
         assert_eq!((ending(b".gitignore"), ending(b"a."), ending(b"a.b.c")), (&b""[..], &b""[..], &b".c"[..]));
+    }
+
+    /// Windows can be told to keep them apart in a folder, as Linux does everywhere.
+    #[test]
+    fn names_that_differ_only_in_large_letters() {
+        let mut b = Builder::new(TOP);
+        let [large, small, only] = ["Akte", "akte", "Nur"].map(|name| b.add(0, name, Kind::File(1), 0));
+        let t = b.build();
+        let found = t.find(&["Akte", "akte", "Nur", "nur"].map(on_top));
+        assert_eq!(found, [Some(large), Some(small), Some(only), cfg!(windows).then_some(only)]);
     }
 
     #[test]
