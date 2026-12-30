@@ -1,3 +1,15 @@
+## Neu in 0.5.2
+
+- Kleine Verbesserungen im Hintergrund
+
+## New in 0.5.2
+
+- Small improvements behind the scenes
+
+## Für Entwickler
+
+- Neuerungen: Bringt eine Version der Bausteine nur Technisches, steht in den Programmen der Hinweis auf ihr Update statt „Kleine Verbesserungen im Hintergrund“.
+
 ## Neu in 0.5.1
 
 - Kleine Verbesserungen im Hintergrund
