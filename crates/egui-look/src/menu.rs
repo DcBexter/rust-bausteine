@@ -145,26 +145,29 @@ pub fn menu_radio(ui: &mut Ui, on: bool, text: &str, shortcut: &str) -> Response
     marked(ui, on, Role::MenuItemRadio, text, shortcut)
 }
 
+fn draw_mark(ui: &Ui, rect: Rect, on: bool, round: bool) {
+    let (pal, painter, size) = (pal(ui), ui.painter(), rect.width());
+    let corner = if round { size / 2.0 } else { 4.0 };
+    if !on {
+        painter.rect_stroke(rect, corner, Stroke::new(1.5, pal.weak), StrokeKind::Inside);
+        return;
+    }
+    painter.rect_filled(rect, corner, pal.accent);
+    if round {
+        painter.circle_filled(rect.center(), size * 0.2, pal.on_accent);
+    } else {
+        let line = [(0.24, 0.52), (0.43, 0.7), (0.77, 0.32)].map(|(x, y)| rect.min + size * vec2(x, y));
+        painter.line(line.to_vec(), Stroke::new(size / 8.0, pal.on_accent));
+    }
+}
+
 /// An entry with a mark in front: filled when it is on, only a border when not.
 fn marked(ui: &mut Ui, on: bool, role: Role, text: &str, shortcut: &str) -> Response {
     let (mark, size) = (IdSalt::new("mark"), ui.spacing().icon_width);
     let entry = Button::new((Atom::custom(mark, Vec2::splat(size)), text)).gap(ui.spacing().icon_spacing);
     let entry = entry.shortcut_text(shortcut).atom_ui(ui);
     if let Some(rect) = entry.rect(mark) {
-        let rect = Rect::from_center_size(rect.center(), Vec2::splat(size));
-        let (pal, painter, round) = (pal(ui), ui.painter(), role == Role::MenuItemRadio);
-        let corner = if round { size / 2.0 } else { 4.0 };
-        if on {
-            painter.rect_filled(rect, corner, pal.accent);
-        } else {
-            painter.rect_stroke(rect, corner, Stroke::new(1.5, pal.weak), StrokeKind::Inside);
-        }
-        if on && round {
-            painter.circle_filled(rect.center(), size * 0.2, pal.on_accent);
-        } else if on {
-            let line = [(0.24, 0.52), (0.43, 0.7), (0.77, 0.32)].map(|(x, y)| rect.min + size * vec2(x, y));
-            painter.line(line.to_vec(), Stroke::new(size / 8.0, pal.on_accent));
-        }
+        draw_mark(ui, Rect::from_center_size(rect.center(), Vec2::splat(size)), on, role == Role::MenuItemRadio);
     }
     let response = entry.response;
     response.ctx.accesskit_node_builder(response.id, |node| {

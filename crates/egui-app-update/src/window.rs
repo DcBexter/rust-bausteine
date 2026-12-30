@@ -236,14 +236,7 @@ impl Updater {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let Some(window) = self.window.take() else { return event };
-        let (now, esc) = (ctx.time(), egui::Key::Escape);
-        let deaf = now < self.deaf_until;
-        let typed =
-            |event: &mut egui::Event| matches!(event, egui::Event::Key { key, pressed: true, .. } if *key != esc);
-        // until nobody has typed for a second
-        if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
-            self.deaf_until = now + 1.0;
-        }
+        let deaf = self.is_deaf(ctx);
         let title = self.title(&window, settings);
         let mut stay = true;
         let modal = egui::Modal::new(egui::Id::unique("egui-app-update")).frame(egui_look::dialog_frame(ctx));
@@ -283,18 +276,34 @@ impl Updater {
             // the version started next looks at once: what was found counts from this one
             settings.last = 0;
         }
-        let close = if matches!(window, Window::Busy(_)) {
-            // not after a click beside it: that happens too easily
-            let esc = response.is_top_modal && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, esc));
-            (!stay || esc) && self.cancel()
-        } else {
-            !stay || response.should_close()
-        };
+        let close = self.closes(ctx, &window, stay, &response);
         // a button may have opened the next one
         if self.window.is_none() && !close {
             self.window = Some(window);
         }
         event
+    }
+
+    /// `stay` is the answer of what stands in the window.
+    fn closes(&mut self, ctx: &egui::Context, window: &Window, stay: bool, response: &egui::ModalResponse<()>) -> bool {
+        if !matches!(window, Window::Busy(_)) {
+            return !stay || response.should_close();
+        }
+        // not after a click beside it: that happens too easily
+        let esc = |input: &mut egui::InputState| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        (response.is_top_modal && ctx.input_mut(esc) || !stay) && self.cancel()
+    }
+
+    /// What someone types while the window comes up by itself is not for it, until nobody has typed for a second.
+    fn is_deaf(&mut self, ctx: &egui::Context) -> bool {
+        use egui::{Event, Key};
+        let now = ctx.time();
+        let deaf = now < self.deaf_until;
+        let typed = |event: &mut Event| matches!(event, Event::Key { key, pressed: true, .. } if *key != Key::Escape);
+        if deaf && ctx.input_mut(|input| input.events.extract_if(.., typed).count()) > 0 {
+            self.deaf_until = now + 1.0;
+        }
+        deaf
     }
 
     /// Leaves the work alone: it ends by itself, and nobody hears its answer. False when it is too late for that.
