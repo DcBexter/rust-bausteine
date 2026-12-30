@@ -211,7 +211,7 @@ jobs:
           TERMINAL: ${{ inputs.terminal }}
           TERMINAL_DATEIEN: ${{ inputs.terminal-dateien }}
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends rpm
+          sh .gemeinsam/ablauf/apt.sh rpm
           sh .gemeinsam/ablauf/linux.sh
           cp target/LIZENZEN.txt dist/
       - name: Weitere Dateien des Programms
