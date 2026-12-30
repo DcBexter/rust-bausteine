@@ -343,15 +343,8 @@ impl View {
         if k.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
-        if let Some(m) = &mut self.message {
-            let page = self.high.max(3) - 2;
-            match k.code {
-                KeyCode::Up => m.top = m.top.saturating_sub(1),
-                KeyCode::Down => m.top += 1,
-                KeyCode::PageUp => m.top = m.top.saturating_sub(page),
-                KeyCode::PageDown => m.top += page,
-                _ => self.message = None,
-            }
+        if self.message.is_some() {
+            self.key_message(k.code);
             return true;
         }
         self.note.clear();
@@ -380,6 +373,19 @@ impl View {
             return true;
         }
         self.key_list(k)
+    }
+
+    /// Moves what is there to be read, or closes it.
+    fn key_message(&mut self, key: KeyCode) {
+        let Some(m) = &mut self.message else { return };
+        let page = self.high.max(3) - 2;
+        match key {
+            KeyCode::Up => m.top = m.top.saturating_sub(1),
+            KeyCode::Down => m.top += 1,
+            KeyCode::PageUp => m.top = m.top.saturating_sub(page),
+            KeyCode::PageDown => m.top += page,
+            _ => self.message = None,
+        }
     }
 
     fn key_list(&mut self, k: KeyEvent) -> bool {

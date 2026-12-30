@@ -429,6 +429,17 @@ impl View {
         }))
     }
 
+    /// Those of all columns but the name: sign, number of files, date, size, bar and share. The names need the room most:
+    /// first the date and the number of files give way, then the bar; but what the list is sorted by is there.
+    fn widths(&self, width: u16) -> [usize; 6] {
+        let (wide, by) = (width >= 100, self.order().by);
+        let counts = self.show != Show::Files && (wide || by == By::Files);
+        let dates = wide || by == By::Time;
+        let bar = [(120, 20), (60, 10)].iter().find(|w| width >= w.0).map_or(0, |w| w.1);
+        let share = if width < 60 && (counts || dates) { 0 } else { 7 };
+        [1, if counts { 9 } else { 0 }, if dates { 10 } else { 0 }, 9, bar, share]
+    }
+
     fn entries(&self, f: &mut Frame, area: Rect, tree: &Tree, shown: Range<usize>, titled: bool) {
         let by_file = self.show == Show::Files;
         if self.rows.is_empty() {
@@ -436,13 +447,7 @@ impl View {
             return f.render_widget(text.dim(), area);
         }
         let whole = tree.node(if by_file { tree.root } else { self.dir }).alloc;
-        // the names need the room most: first the date and the number of files give way, then the bar; but what the list is
-        // sorted by is there
-        let (wide, by) = (area.width >= 100, self.order().by);
-        let (counts, dates) = (if by_file { false } else { wide || by == By::Files }, wide || by == By::Time);
-        let bar_width = [(120, 20), (60, 10)].iter().find(|w| area.width >= w.0).map_or(0, |w| w.1);
-        let share_width = if area.width < 60 && (counts || dates) { 0 } else { 7 };
-        let widths = [1, if counts { 9 } else { 0 }, if dates { 10 } else { 0 }, 9, bar_width, share_width];
+        let widths = self.widths(area.width);
         // one cell between two columns
         let name = (area.width as usize).saturating_sub(widths.iter().sum::<usize>() + widths.len());
         let rows = shown.map(|i| {
@@ -455,7 +460,7 @@ impl View {
                 right(if n.is_dir() { count(n.files as u64) } else { String::new() }).dim(),
                 right(date(n.mtime)).dim(),
                 right(bytes(n.alloc)),
-                Line::from(bar_spans(share, bar_width, Color::Cyan)).into(),
+                Line::from(bar_spans(share, widths[4], Color::Cyan)).into(),
                 right(percent(share)),
             ])
             .style(chosen(i == self.at))
@@ -490,21 +495,21 @@ impl View {
             let id = self.rows[i];
             let n = tree.node(id);
             let (first, last) = (i == 0 || group(i - 1) != group(i), group(i + 1) != group(i));
-            let bracket = if first {
-                "┌"
-            } else if last {
-                "└"
-            } else {
-                "│"
+            let bracket = match (first, last) {
+                (true, _) => "┌",
+                (_, true) => "└",
+                _ => "│",
             };
             let same = group(i).filter(|_| first).and_then(|&g| self.session.groups()?.get(g));
-            let marked = self.marked.contains(&id);
-            let line = self.entry_line(tree, id, name);
+            let (mut sign, mut line) = ("[ ]".dim(), self.entry_line(tree, id, name));
+            if self.marked.contains(&id) {
+                (sign, line) = ("[x]".yellow(), line.yellow());
+            }
             Row::new([
                 pointer(i == self.at),
                 bracket.dim().into(),
-                Cell::from(if marked { "[x]".yellow() } else { "[ ]".dim() }),
-                if marked { line.yellow() } else { line }.into(),
+                sign.into(),
+                line.into(),
                 right(same.map_or(String::new(), |g| format!("{} ×", g.ids.len()))),
                 right(bytes(n.alloc)),
                 right(date(n.mtime)).dim(),
