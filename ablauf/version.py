@@ -11,6 +11,7 @@ FOLDER = "neuerungen"
 CHANGELOG = pathlib.Path("NEUERUNGEN.md")
 KINDS = "feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert"
 RELEASED = ("feat", "fix", "perf")
+NEEDS = {"eintragen": 1, "pruefen": 2, "aufraeumen": 2}  # so viele Argumente mindestens
 
 
 def git(*args):
@@ -122,6 +123,8 @@ def enter(version):
 
 
 def main(what, *args):
+    if len(args) < NEEDS.get(what, 0):
+        sys.exit(__doc__)
     if what == "naechste":
         print(upcoming("--bibliothek" in args) or "")
     elif what == "aktuell":

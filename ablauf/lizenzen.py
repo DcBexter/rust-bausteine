@@ -2,6 +2,7 @@
 Gilt für Windows und Linux zusammen. Aufruf im Ordner des Programms: python lizenzen.py <Ziel> <Name>"""
 import json, pathlib, subprocess, sys
 
+sys.stderr.reconfigure(encoding="utf-8")
 if len(sys.argv) != 3:
     sys.exit(__doc__)
 

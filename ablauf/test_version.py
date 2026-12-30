@@ -1,5 +1,5 @@
 """python ablauf/test_version.py, prüft auch in einem Wegwerf-Repo"""
-import os, pathlib, subprocess, tempfile, unittest
+import os, pathlib, subprocess, sys, tempfile, unittest
 
 from version import by_hand, complaint, following, last_tag, main, new_texts, placeholder, tidy, upcoming, with_version
 
@@ -50,6 +50,14 @@ def commit(title, **files):
     git("add", "-A")
     git("commit", "-q", "--allow-empty", "-m", title)
 
+
+# fehlende Argumente: Hilfe statt Traceback, auch umgeleitet unter Windows mit Umlauten
+folder = pathlib.Path(__file__).parent
+for script, *args in [["version.py"], ["version.py", "eintragen"], ["version.py", "pruefen", "fix: x"], ["version.py", "aufraeumen", "1.0.0"],
+                      ["neuerungen.py"], ["lizenzen.py"]]:
+    done = subprocess.run([sys.executable, folder / script, *args], capture_output=True, env=os.environ | {"PYTHONIOENCODING": "cp1252"})
+    said = done.stderr.decode("utf-8")
+    assert done.returncode == 1 and "Aufruf im Ordner des Programms" in said and not said.isascii() and "Traceback" not in said, (script, args, said)
 
 back = os.getcwd()
 with tempfile.TemporaryDirectory() as folder:
