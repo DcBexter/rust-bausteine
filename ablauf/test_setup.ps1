@@ -1,6 +1,7 @@
 # pwsh ablauf/test_setup.ps1 auf einem Wegwerf-Rechner mit Windows, Inno Setup 6, Rust und Administratorrechten, sonst macht es die CI.
 # Baut Setups eines kleinen Programms mit installer/basis.iss und spielt Updates durch, im eigenen Konto und für alle:
 # ohne Fragen, während das Programm läuft, mit einer neuen Option, mit einer Version, die nicht startet, und mit Abbruch.
+# Vorher: welche Seite zuerst kommt, und „für alle“ in einem anderen Ordner.
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 $work = Join-Path ([IO.Path]::GetTempPath()) "test_setup_$PID"
@@ -75,6 +76,37 @@ foreach ($n in 1..5) {
   Move-Item "$work\dist\Kleiner-Setup-Test-Setup.exe" "$work\Setup$n.exe"
 }
 
+# Fragt das Setup beim ersten Mal nach dem Ordner? Dann heißt der Knopf der ersten Seite „Weiter“, sonst „Installieren“.
+function Test-FirstPage($mode, $button) {
+  "== erste Seite $mode"
+  Start-Process "$work\Setup1.exe" $mode
+  $there = 0
+  for ($i = 0; $i -lt 60 -and $there -eq 0; $i++) {
+    Start-Sleep -Milliseconds 500
+    $window = [W.U]::FindWindowW('TWizardForm', [NullString]::Value)
+    if ($window -ne 0) { $there = [W.U]::FindWindowExW($window, 0, 'TNewButton', $button) }
+  }
+  Save-Screen "erste$($mode.Trim('/'))"
+  Get-Process 'Setup1*' | Stop-Process -Force -ErrorAction Ignore
+  Assert ($there -ne 0) "Knopf $button"
+  Start-Sleep 1
+}
+
+# /DIR gilt auch für alle, und Updates bleiben dort.
+function Test-Folder {
+  '== /ALLUSERS mit /DIR'
+  $dir = "$work\anderer Ordner"
+  foreach ($n in 1, 2) {
+    $where = if ($n -eq 1) { "/DIR=`"$dir`"" } else { '/UPDATE=1' }
+    $setup = Start-Process "$work\Setup$n.exe" "/VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS $where" -Wait -PassThru
+    Assert ($setup.ExitCode -eq 0 -and (Get-FileHash "$dir\$name.exe").Hash -eq (Get-FileHash "$work\$n.exe").Hash) "Version $n im Ordner"
+  }
+  Assert (!(Test-Path "$env:ProgramFiles\$name")) 'nur dort'
+  Start-Process "$dir\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
+  for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep 1 }
+  Assert (!(Test-Path $dir)) 'entfernt'
+}
+
 function Test-Updates($mode, $root, $dir, $pathKey) {
   "== $mode"
   $exe = "$dir\$name.exe"
@@ -146,6 +178,9 @@ Push-Location $repo
 try {
   cargo test --locked -q -p egui-app-update --lib --no-run
   if ($LASTEXITCODE) { throw 'cargo' }
+  Test-FirstPage '/CURRENTUSER' '&Next'
+  Test-FirstPage '/ALLUSERS' '&Install'
+  Test-Folder
   Test-Updates '/CURRENTUSER' HKCU "$env:LOCALAPPDATA\Programs\$name" 'HKCU:\Environment'
   Test-Updates '/ALLUSERS' HKLM "$env:ProgramFiles\$name" 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 } finally {
