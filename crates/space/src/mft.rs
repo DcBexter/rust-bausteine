@@ -164,58 +164,74 @@ fn short(number: u64) -> u32 {
     u32::try_from(number).unwrap_or(NONE)
 }
 
+/// What the attributes in one record say.
+#[derive(Default)]
+struct Said {
+    mtime: u32,
+    attributes: u32,
+    /// Parent and name.
+    names: Vec<(u64, OsString)>,
+    /// Of the file's own content, when that stands here.
+    size: Option<u64>,
+    alloc: u64,
+    tag: Option<u32>,
+    /// The cluster the tag lies in when it had no room in the record.
+    outside: Option<u64>,
+}
+
+impl Said {
+    fn in_record(r: &[u8], number: u64) -> Said {
+        let mut said = Said::default();
+        for (kind, name, a) in attributes(r) {
+            match kind {
+                0x10 => {
+                    let c = content(a);
+                    (said.mtime, said.attributes) = (seconds(u64_at(c, 8) as i64), u32_at(c, 32));
+                }
+                0x30 => said.names.extend(file_name(a)),
+                // the list of broken sectors is as large as the drive, but takes up nothing
+                DATA if number != BAD_CLUSTERS => {
+                    let (size, alloc) = data(name, a);
+                    said.alloc = said.alloc.saturating_add(alloc);
+                    said.size = size.map(|s| s.saturating_add(said.size.unwrap_or(0))).or(said.size);
+                }
+                REPARSE if a[8] == 0 => said.tag = Some(u32_at(content(a), 0)),
+                REPARSE => said.outside = runs_from_record(r, REPARSE, 1).first().filter(|r| r.0 == 0).map(|r| r.1),
+                _ => {}
+            }
+        }
+        // Links have no content of their own. So it is a cloud, and there is no need for a read for each of its files.
+        if said.outside.is_some() && said.size > Some(0) {
+            (said.tag, said.outside) = (Some(CLOUD_TAG), None);
+        }
+        said
+    }
+}
+
 impl Piece {
     fn record(&mut self, r: &mut [u8], number: u64) {
         let flags = u16_at(r, 22);
         if flags & 1 == 0 || !repair(r) {
             return;
         }
-        let r = &*r;
         let base = u64_at(r, 32) & 0xFFFF_FFFF_FFFF;
-        let mut n = Node { parent: NONE, ext: NONE, flags: if flags & 2 != 0 { DIR } else { 0 }, ..Default::default() };
-        let mut names = Vec::new();
-        // whether the size of the file's own content stands here
-        let mut own = false;
-        let (mut attributes_of_it, mut tag, mut outside) = (0, None, None);
-        for (kind, name, a) in attributes(r) {
-            match kind {
-                0x10 => {
-                    let c = content(a);
-                    n.mtime = seconds(u64_at(c, 8) as i64);
-                    attributes_of_it = u32_at(c, 32);
-                    if attributes_of_it & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
-                        n.flags |= HIDDEN;
-                    }
-                }
-                0x30 => names.extend(file_name(a)),
-                // the list of broken sectors is as large as the drive, but takes up nothing
-                DATA if number != BAD_CLUSTERS => {
-                    let (size, alloc) = data(name, a);
-                    n.alloc = n.alloc.saturating_add(alloc);
-                    if let Some(s) = size {
-                        n.size = n.size.saturating_add(s);
-                        own = true;
-                    }
-                }
-                REPARSE if a[8] == 0 => tag = Some(u32_at(content(a), 0)),
-                REPARSE => outside = runs_from_record(r, REPARSE, 1).first().filter(|r| r.0 == 0).map(|r| r.1),
-                _ => {}
-            }
-        }
-        // Links have no content of their own. So it is a cloud, and there is no need for a read for each of its files.
-        if outside.is_some() && n.size > 0 {
-            (tag, outside) = (Some(CLOUD_TAG), None);
-        }
+        let Said { mtime, attributes, names, size, alloc, tag, outside } = Said::in_record(r, number);
         self.outside.extend(outside.map(|cluster| (short(if base != 0 { base } else { number }), cluster)));
         if base != 0 {
-            let sums = [own.then_some(More::Size(n.size)), (n.alloc > 0).then_some(More::Alloc(n.alloc))];
+            let sums = [size.map(More::Size), (alloc > 0).then_some(More::Alloc(alloc))];
             let names = names.into_iter().map(|(parent, name)| More::Name { parent, name });
             let more = sums.into_iter().flatten().chain(tag.map(More::Tag)).chain(names);
             self.more.extend(more.map(|m| (short(base), m)));
             return;
         }
         let reparse = if tag.is_some() || outside.is_some() { FILE_ATTRIBUTE_REPARSE_POINT } else { 0 };
-        n.flags |= marks(attributes_of_it | reparse, tag);
+        let mut n = Node { ext: NONE, mtime, size: size.unwrap_or(0), alloc, ..Default::default() };
+        n.flags = marks(attributes | reparse, tag);
+        for (is, flag) in
+            [(u32::from(flags) & 2, DIR), (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM), HIDDEN)]
+        {
+            n.flags |= if is != 0 { flag } else { 0 };
+        }
         let mut names = names.into_iter();
         let (parent, name) = names.next().unwrap_or((u64::MAX, OsString::new()));
         n.parent = short(parent);
@@ -561,6 +577,22 @@ fn read(volume: &File, todo: &[Run], size: u64, slow: Option<&Mutex<()>>, p: &Pr
     Ok(pieces.into_iter().map(|p| p.1).collect())
 }
 
+/// The entries with several names, each by the number of its record. Links know the size and marks of their file only now.
+fn other_names(nodes: &mut [Node], numbers: &[u32], at: impl Fn(u64) -> u32) -> Vec<(u64, u32)> {
+    let mut names = Vec::new();
+    for (i, &number) in numbers.iter().enumerate() {
+        let (record, first) = (number as u64, at(number as u64));
+        if nodes[i].is(LINK) && first != NONE {
+            let n = nodes[first as usize];
+            (nodes[i].size, nodes[i].flags) = (n.size, n.flags | LINK);
+            names.extend([(record, first), (record, i as u32)]);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Brings the pieces together: record numbers become places in the tree.
 fn join(mut pieces: Vec<Piece>, records: usize, path: String) -> Result<Tree, String> {
     let more: Vec<_> = pieces.iter_mut().flat_map(|p| std::mem::take(&mut p.more)).collect();
@@ -582,18 +614,8 @@ fn join(mut pieces: Vec<Piece>, records: usize, path: String) -> Result<Tree, St
             numbers.push(r);
         }
     }
-    // links know the size and marks of their file only now, and parents are still record numbers
-    let mut names = Vec::new();
-    for i in 0..all.nodes.len() {
-        let first = at(numbers[i] as u64);
-        if all.nodes[i].is(LINK) && first != NONE {
-            let n = all.nodes[first as usize];
-            (all.nodes[i].size, all.nodes[i].flags) = (n.size, n.flags | LINK);
-            names.extend([(numbers[i] as u64, first), (numbers[i] as u64, i as u32)]);
-        }
-    }
-    names.sort_unstable();
-    names.dedup();
+    let names = other_names(&mut all.nodes, &numbers, at);
+    // parents are still record numbers
     let dirs: Vec<bool> = all.nodes.par_iter().map(|n| n.is_dir()).collect();
     all.nodes.par_iter_mut().for_each(|n| {
         let p = at(n.parent as u64);

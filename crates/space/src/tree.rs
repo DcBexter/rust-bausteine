@@ -319,14 +319,23 @@ impl Tree {
         path.into()
     }
 
+    /// What is in a folder by its names, and where nothing else is called that also by those in small letters.
+    fn by_name(&self, dir: u32) -> HashMap<Cow<'_, [u8]>, u32> {
+        let kids = self.kids(dir);
+        let mut list: HashMap<_, _> = kids.iter().map(|&k| (Cow::Borrowed(self.name_bytes(k)), k)).collect();
+        if cfg!(windows) {
+            for &k in kids {
+                list.entry(Cow::Owned(fold(self.name_bytes(k)))).or_insert(k);
+            }
+        }
+        list
+    }
+
     /// The entries with these paths, `None` for those that are not (or no longer) in the tree. Windows does not tell
     /// large and small letters apart, so neither does this there, unless there is a name that is the same altogether.
     pub fn find(&self, paths: &[PathBuf]) -> Vec<Option<u32>> {
         // each folder on the way is only searched once, however many paths lead through it
         let mut names: HashMap<u32, HashMap<Cow<'_, [u8]>, u32>> = HashMap::new();
-        let fold = |name: &[u8]| {
-            if cfg!(windows) { String::from_utf8_lossy(name).to_lowercase().into_bytes() } else { name.to_vec() }
-        };
         let start = Path::new(&self.path);
         let mut one = |path: &PathBuf| {
             let mut rest = path.components();
@@ -339,16 +348,7 @@ impl Tree {
             // `X:` is written without, but the paths in it are not
             let mut rest = rest.filter(|part| *part != Component::RootDir);
             rest.try_fold(self.root, |dir, part| {
-                let list = names.entry(dir).or_insert_with(|| {
-                    let mut list: HashMap<_, _> =
-                        self.kids(dir).iter().map(|&k| (Cow::Borrowed(self.name_bytes(k)), k)).collect();
-                    if cfg!(windows) {
-                        for &k in self.kids(dir) {
-                            list.entry(Cow::Owned(fold(self.name_bytes(k)))).or_insert(k);
-                        }
-                    }
-                    list
-                });
+                let list = names.entry(dir).or_insert_with(|| self.by_name(dir));
                 let name = part.as_os_str().as_encoded_bytes();
                 list.get(name).or_else(|| list.get(&*fold(name))).copied()
             })
@@ -648,6 +648,11 @@ fn drop_node(n: &mut Node, exts: &mut [Ext]) {
         (e.size, e.alloc, e.files) = (e.size.saturating_sub(n.size), e.alloc.saturating_sub(n.alloc), e.files - 1);
     }
     n.flags |= GONE;
+}
+
+/// A name for where the system does not tell large and small letters apart.
+fn fold(name: &[u8]) -> Vec<u8> {
+    if cfg!(windows) { String::from_utf8_lossy(name).to_lowercase().into_bytes() } else { name.to_vec() }
 }
 
 /// The ending of a file name with its dot. `.gitignore` has none.
