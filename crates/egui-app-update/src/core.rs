@@ -461,15 +461,11 @@ fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -
         return Err(failed(IN_THE_WAY.into()));
     }
     let own = tempfile::tempdir().map_err(failed)?;
-    let setup = own.path().join("Setup.exe");
-    std::fs::write(&setup, data).map_err(failed)?;
-    let mut code = None;
     let args = setup_args(for_all, program.terminal && std::env::var_os("SSH_CONNECTION").is_some());
-    again(|| {
-        code = Command::new(&setup).args(&args).status()?.code();
-        Ok(())
-    })
-    .map_err(failed)?;
+    let code = run_setup(&own.path().join("Setup.exe"), data, &args).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData => program.text("The file loaded is damaged. Nothing was changed.", &[]),
+        _ => failed(error),
+    })?;
     let moved = moved_aside(folder);
     if code != Some(0) {
         // the setup does this itself, unless something has ended it
@@ -487,6 +483,42 @@ fn install_by_setup(program: &Program, exe: &Path, for_all: bool, data: &[u8]) -
     }
     // where all share the program, this one may not bring anything back
     start_or_restore(program, exe, if for_all { &[] } else { &moved }, 15, Duration::from_secs(1))
+}
+
+/// Writes the setup, runs it and tells how it ended. It stays the file that was checked until then, also while Windows
+/// asks for the administrator.
+fn run_setup(setup: &Path, data: &[u8], args: &[&str]) -> io::Result<Option<i32>> {
+    std::fs::write(setup, data)?;
+    let _held = hold(setup, data)?;
+    let mut code = None;
+    again(|| {
+        code = Command::new(setup).args(args).status()?.code();
+        Ok(())
+    })?;
+    Ok(code)
+}
+
+/// While the file is open like this, everyone can read and start it, but nobody can change, rename or delete it, nor
+/// move its folder. An error if something else is in it.
+fn hold(file: &Path, content: &[u8]) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ: u32 = 1;
+        options.share_mode(SHARE_READ);
+    }
+    let mut held = None;
+    // a virus scanner that may still delete it has to let go first
+    again(|| {
+        held = Some(options.open(file)?);
+        Ok(())
+    })?;
+    let mut found = Vec::with_capacity(content.len());
+    let mut held = held.expect("opened above");
+    held.read_to_end(&mut found)?;
+    if found == content { Ok(held) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the setup was changed")) }
 }
 
 fn setup_args(for_all: bool, unseen: bool) -> Vec<&'static str> {
@@ -875,9 +907,18 @@ mod tests {
 
         /// Others may read the file, but not rename or delete it.
         pub fn hold(file: &Path, pauses: u32) {
-            use std::os::windows::fs::OpenOptionsExt;
             const SHARE_READ: u32 = 1;
-            let file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(file).unwrap();
+            hold_with(SHARE_READ, file, pauses);
+        }
+
+        /// Others may not even read it.
+        pub fn hold_alone(file: &Path, pauses: u32) {
+            hold_with(0, file, pauses);
+        }
+
+        fn hold_with(share: u32, file: &Path, pauses: u32) {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap();
             HELD.with_borrow_mut(|held| held.push((pauses, file)));
         }
 
@@ -1061,6 +1102,43 @@ mod tests {
         assert!(
             !is_same_folder("", Path::new("")) && !is_same_folder(r"C:\Programs", Path::new(r"C:\Programs\My Tool"))
         );
+    }
+
+    /// The setup here is the command line of Windows, which tries to move itself away.
+    #[cfg(windows)]
+    #[test]
+    fn the_setup_that_runs_is_the_one_that_was_checked() {
+        let folder = tempfile::tempdir().unwrap();
+        let (setup, other) = (folder.path().join("Setup.exe"), folder.path().join("other.exe"));
+        let cmd = std::fs::read(std::env::var_os("ComSpec").unwrap()).unwrap();
+        let own = setup.to_string_lossy();
+        assert_eq!(run_setup(&setup, &cmd, &["/c", "exit", "7"]).unwrap(), Some(7));
+        assert_eq!(run_setup(&setup, &cmd, &["/c", "move", "/y", &own, &other.to_string_lossy()]).unwrap(), Some(1));
+        assert!(setup.exists() && !other.exists());
+        // nothing holds it afterwards, or the folder could not go
+        std::fs::remove_file(&setup).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_file_stays_what_it_is() {
+        let folder = tempfile::tempdir().unwrap();
+        let own = folder.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        let (setup, other) = (own.join("Setup.exe"), folder.path().join("other"));
+        std::fs::write(&setup, NEW).unwrap();
+        std::fs::write(&other, "other").unwrap();
+        // while the scanner has it, it is waited for
+        scanner::hold_alone(&setup, 0);
+        let held = hold(&setup, NEW).unwrap();
+        assert!(scanner::holds_nothing());
+        assert!(std::fs::write(&setup, "other").is_err() && std::fs::remove_file(&setup).is_err());
+        assert!(std::fs::rename(&other, &setup).is_err() && std::fs::rename(&own, folder.path().join("away")).is_err());
+        assert_eq!(std::fs::read(&setup).unwrap(), NEW);
+        drop(held);
+        // changed before it was held
+        std::fs::write(&setup, "other").unwrap();
+        assert_eq!(hold(&setup, NEW).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     /// `ablauf/test_setup.ps1` builds the setup, installs the version before and says what it expects.
