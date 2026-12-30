@@ -6,7 +6,7 @@ use egui_look::Density;
 use space::tree::{Builder, Kind};
 use space::{Left, Mark, Outcome};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The program around the view: only counts what it is asked for.
 struct Program {
@@ -940,14 +940,67 @@ fn rows_after_opening_and_closing() {
     assert_eq!(counts, [46, 43, 43, 45, 1, 45, 46, 43, 43, 45, 1, 45]);
 }
 
+/// When the next picture is due.
+fn pause(rig: &Rig) -> Duration {
+    rig.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap()
+}
+
+/// Every sign of something going on has a name, and none asks for more pictures than it needs.
+#[test]
+fn what_goes_on_is_named_and_drawn_calmly() {
+    let calm = |rig: &mut Rig, name: &str| {
+        rig.run_steps(3);
+        assert!(
+            (Duration::from_millis(90)..=Duration::from_millis(110)).contains(&pause(rig)),
+            "{name}: {:?}",
+            pause(rig)
+        );
+        let sign = rig.get_by_role(Role::ProgressIndicator);
+        assert!(sign.accesskit_node().label().is_some_and(|l| l.contains(name)), "{name}: {sign:?}");
+    };
+    // the drives still have to answer; nothing is read when the test ends before that
+    let mut rig = rig(vec2(800.0, 500.0), Arc::new(nothing_stays), |view| view.session.load_drives());
+    if rig.state().view.session.drives.is_empty() && rig.state().view.session.is_listing() {
+        calm(&mut rig, "Laufwerke werden gesucht");
+    }
+    let mut rig = shown(small(), vec2(1000.0, 700.0));
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    rig.state_mut().view.session.restore = Some(Arc::new(move |paths| {
+        _ = wait.lock().unwrap().recv();
+        vec![Ok(()); paths.len()]
+    }));
+    rig.state_mut().view.session.ask(vec![3], Way::Bin);
+    until(&mut rig, |v| v.session.question().is_some());
+    rig.state_mut().view.session.answer(true);
+    calm(&mut rig, "In den Papierkorb: 0 von 1");
+    let gone = Outcome { path: "X:/zwei.bin".into(), left: Left::Nothing, why: None };
+    rig.state_mut().view.session.deleted(vec![gone]);
+    until(&mut rig, |v| !v.session.is_busy());
+    rig.state_mut().view.session.undo();
+    calm(&mut rig, "Wird aus dem Papierkorb zurückgeholt");
+    drop(go);
+}
+
+/// A computer without drives, or one that does not tell: that is said, and nothing turns for ever.
+#[test]
+fn without_drives_nothing_turns() {
+    let mut rig = rig(vec2(800.0, 500.0), Arc::new(nothing_stays), |view| {
+        view.session.invent(Vec::new(), small(), Duration::ZERO);
+    });
+    rig.get_by_label_contains("Kein Laufwerk gefunden");
+    assert!(rig.query_by_role(Role::ProgressIndicator).is_none());
+    rig.run_steps(30);
+    assert!(pause(&rig) > Duration::from_secs(60), "{:?}", pause(&rig));
+}
+
 /// Nothing moves: nothing is drawn.
 #[test]
 fn at_rest_it_draws_nothing() {
     let mut rig = shown(sample(), vec2(1000.0, 700.0));
     rig.run_steps(30);
     rig.run();
-    let delay = rig.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
-    assert!(delay > Duration::from_secs(60), "{delay:?}");
+    assert!(pause(&rig) > Duration::from_secs(60), "{:?}", pause(&rig));
 }
 
 /// How long a frame takes with 2.4 million entries, every folder open:

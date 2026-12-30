@@ -35,7 +35,6 @@ use space::{Action, News, Session, Stays, Way};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
 
 /// More rows than anyone scrolls through; the search finds the others.
 pub(crate) const MOST_ROWS: usize = 100_000;
@@ -318,7 +317,7 @@ impl View {
         self.dialogs(ui.ctx());
         self.act();
         if self.session.is_waiting() {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ui.ctx().request_repaint_after(parts::TICK);
         }
         std::mem::take(&mut self.actions)
     }

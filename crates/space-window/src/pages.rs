@@ -1,7 +1,8 @@
 //! How the page looks: the drives to choose from, the lists with the map below them, and the questions in front.
 
 use crate::parts::{
-    Col, Table, body, cut, icons, number, share_cell, swatch, tab_button, text, title, usage_bar, weak,
+    Col, Table, body, cut, icons, number, progress_bar, share_cell, spinner, swatch, tab_button, text, title,
+    usage_bar, weak,
 };
 use crate::parts::{item, paint_row, say, short, width};
 use crate::rows::{Rows, reveal_name};
@@ -109,13 +110,23 @@ impl View {
             }
         }
         if self.session.drives.is_empty() {
-            ui.spinner();
+            if self.session.is_listing() {
+                ui.horizontal(|ui| {
+                    let sign = spinner(ui, sizes(ui.ctx()).height);
+                    sign.labelled_by(ui.label(t("Laufwerke werden gesucht …", "Looking for drives …")).id);
+                });
+            } else {
+                let none = t(
+                    "Kein Laufwerk gefunden. Ein Ordner lässt sich trotzdem wählen.",
+                    "No drive found. You can still choose a folder.",
+                );
+                ui.label(none);
+            }
         }
     }
 
     fn progress(&mut self, ui: &mut Ui) {
         let Some((job, _)) = self.session.reading() else { return };
-        let p = pal(ui);
         let (n, d, b) = (job.p.files.load(Relaxed), job.p.dirs.load(Relaxed), job.p.bytes.load(Relaxed));
         // only the file table knows how much is still to come; otherwise what is used on the drive says it
         let table = job.p.done.load(Relaxed) as f32 / 1000.0;
@@ -128,15 +139,12 @@ impl View {
             ui.add_space(ui.available_height() * 0.28);
             ui.vertical_centered(|ui| {
                 let room = ui.available_width();
-                cut(ui, room, |ui| ui.label(title(head, 20.0)));
+                let head = cut(ui, room, |ui| ui.label(title(head, 20.0))).id;
                 ui.label(format!("{} · {} {}", files(n as u64), count(d as u64), t("Ordner", "folders")));
                 ui.label(weak(ui, format!("{} · {} s", bytes(b), decimal(since, 1))));
                 ui.add_space(step::S);
-                if done > 0.0 {
-                    ui.add(egui::ProgressBar::new(done).desired_width(360.0).desired_height(10.0).fill(p.accent));
-                } else {
-                    ui.add(egui::Spinner::new().size(28.0).color(p.accent));
-                }
+                let sign = if done > 0.0 { progress_bar(ui, 360.0, done) } else { spinner(ui, 28.0) };
+                sign.labelled_by(head);
                 ui.add_space(step::S);
                 if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
                     self.todo.push(Do::Stop);
@@ -284,30 +292,30 @@ impl View {
     fn foot(&mut self, ui: &mut Ui, tree: &Tree) {
         let p = pal(ui);
         ui.horizontal(|ui| {
-            ui.set_min_height(sizes(ui.ctx()).height);
+            let high = sizes(ui.ctx()).height;
+            ui.set_min_height(high);
             if let Some((way, at, of)) = self.session.deleting() {
-                ui.spinner();
                 let what = match way {
                     Way::ForGood => t("Wird gelöscht:", "Deleting:"),
                     Way::Bin => t("In den Papierkorb:", "To the recycle bin:"),
                 };
-                let of = count(of as u64);
-                ui.label(format!("{what} {} {} {of}", count(at as u64), t("von", "of")));
+                let text = format!("{what} {} {} {}", count(at as u64), t("von", "of"), count(of as u64));
+                spinner(ui, high).labelled_by(ui.label(text).id);
                 if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
                     self.todo.push(Do::Ask(Action::StopDelete));
                 }
                 return;
             }
             if self.session.is_restoring() {
-                ui.spinner();
-                ui.label(t("Wird aus dem Papierkorb zurückgeholt …", "Being brought back from the recycle bin …"));
+                let what = t("Wird aus dem Papierkorb zurückgeholt …", "Being brought back from the recycle bin …");
+                spinner(ui, high).labelled_by(ui.label(what).id);
                 return;
             }
             if let Some((job, _)) = self.session.reading() {
-                ui.spinner();
+                let sign = spinner(ui, high);
                 let found = format!("… {}", files(job.p.files.load(Relaxed) as u64));
                 let room = ui.available_width() - ui.spacing().item_spacing.x - width(ui, &found);
-                cut(ui, room, |ui| ui.label(job.path.display().to_string()));
+                sign.labelled_by(cut(ui, room, |ui| ui.label(job.path.display().to_string())).id);
                 ui.label(found);
                 return;
             }
@@ -533,9 +541,9 @@ impl View {
         if let Some(p) = self.session.comparing() {
             let (read, total) = (p.read.load(Relaxed), p.total.load(Relaxed));
             let part = read as f32 / total.max(1) as f32;
-            ui.add(egui::ProgressBar::new(part).desired_width(220.0).desired_height(10.0).fill(pal(ui).accent));
             let place = place(tree, self.session.searched());
-            ui.label(format!("{place}: {} {} {}", bytes(read), t("von", "of"), bytes(total)));
+            let text = format!("{place}: {} {} {}", bytes(read), t("von", "of"), bytes(total));
+            progress_bar(ui, 220.0, part).labelled_by(ui.label(text).id);
             if egui_look::button(ui, t("Abbrechen", "Cancel")).clicked() {
                 self.todo.push(Do::StopDups);
             }

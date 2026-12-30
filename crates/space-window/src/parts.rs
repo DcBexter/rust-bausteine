@@ -7,6 +7,9 @@ use egui::{
 };
 use egui_look::{bold, icon, pal, sizes, step};
 
+/// So often something is drawn that moves by itself.
+pub const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Width of the sign that opens a folder.
 pub const ARROW: f32 = 18.0;
 
@@ -102,6 +105,28 @@ pub fn usage_bar(ui: &mut Ui, size: egui::Vec2, part: f32, what: &str) {
     ui.painter().rect_filled(r, round, p.line);
     let full = Rect::from_min_size(r.min, vec2((r.width() * part.clamp(0.0, 1.0)).max(size.y), size.y));
     ui.painter().rect_filled(full, round, if part > 0.9 { p.danger } else { p.accent });
+}
+
+/// Turns while something is going on. That of egui asks for a new picture as often as the screen can show one, all the
+/// time. It needs a text beside it as its name.
+pub fn spinner(ui: &mut Ui, size: f32) -> Response {
+    let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::hover());
+    response.widget_info(|| WidgetInfo::new(Role::ProgressIndicator));
+    if ui.is_rect_visible(r) {
+        ui.ctx().request_repaint_after(TICK);
+        let start = ui.input(|i| i.time) * std::f64::consts::TAU / 1.2;
+        let at = |i: i32| {
+            let (sin, cos) = (start + f64::from(i) * 0.2).sin_cos();
+            r.center() + (size / 2.0 - 2.0) * vec2(cos as f32, sin as f32)
+        };
+        ui.painter().line((0..24).map(at).collect(), Stroke::new(size / 10.0, pal(ui).accent));
+    }
+    response
+}
+
+/// How far something is. It needs a text beside it as its name.
+pub fn progress_bar(ui: &mut Ui, wide: f32, part: f32) -> Response {
+    ui.add(egui::ProgressBar::new(part).desired_width(wide).desired_height(10.0).fill(pal(ui).accent))
 }
 
 pub fn tab_button(ui: &mut Ui, name: &str, on: bool) -> bool {
