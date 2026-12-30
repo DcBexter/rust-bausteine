@@ -33,6 +33,8 @@ const ROOT: u64 = 5;
 const BAD_CLUSTERS: u64 = 8;
 /// The content of a file.
 const DATA: u32 = 0x80;
+/// What makes a file a link or one of a cloud.
+const REPARSE: u32 = 0xC0;
 /// A cloud.
 const CLOUD_TAG: u32 = 0x9000_001A;
 /// No volume is that large, and three such numbers still add up.
@@ -66,6 +68,8 @@ struct Piece {
     /// the record of each node
     records: Vec<u32>,
     more: Vec<(u32, More)>,
+    /// Records whose kind of reparse point lies elsewhere on the volume, and the cluster.
+    outside: Vec<(u32, u64)>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -172,7 +176,7 @@ impl Piece {
         let mut names = Vec::new();
         // whether the size of the file's own content stands here
         let mut own = false;
-        let (mut attributes_of_it, mut tag) = (0, None);
+        let (mut attributes_of_it, mut tag, mut outside) = (0, None, None);
         for (kind, name, a) in attributes(r) {
             match kind {
                 0x10 => {
@@ -193,12 +197,16 @@ impl Piece {
                         own = true;
                     }
                 }
-                // A reparse point. One that lies outside of the record is not looked up, which would be a read for each
-                // file. It is long, as those of clouds are and those of links are not, and a warning too many does no harm.
-                0xC0 => tag = Some(if a[8] == 0 { u32_at(content(a), 0) } else { CLOUD_TAG }),
+                REPARSE if a[8] == 0 => tag = Some(u32_at(content(a), 0)),
+                REPARSE => outside = runs_from_record(r, REPARSE, 1).first().filter(|r| r.0 == 0).map(|r| r.1),
                 _ => {}
             }
         }
+        // Links have no content of their own. So it is a cloud, and there is no need for a read for each of its files.
+        if outside.is_some() && n.size > 0 {
+            (tag, outside) = (Some(CLOUD_TAG), None);
+        }
+        self.outside.extend(outside.map(|cluster| (short(if base != 0 { base } else { number }), cluster)));
         if base != 0 {
             let sums = [own.then_some(More::Size(n.size)), (n.alloc > 0).then_some(More::Alloc(n.alloc))];
             let names = names.into_iter().map(|(parent, name)| More::Name { parent, name });
@@ -206,7 +214,7 @@ impl Piece {
             self.more.extend(more.map(|m| (short(base), m)));
             return;
         }
-        let reparse = if tag.is_some() { FILE_ATTRIBUTE_REPARSE_POINT } else { 0 };
+        let reparse = if tag.is_some() || outside.is_some() { FILE_ATTRIBUTE_REPARSE_POINT } else { 0 };
         n.flags |= marks(attributes_of_it | reparse, tag);
         let mut names = names.into_iter();
         let (parent, name) = names.next().unwrap_or((u64::MAX, OsString::new()));
@@ -455,6 +463,7 @@ struct Table {
     volume: File,
     /// bytes of a record
     size: u64,
+    cluster: u64,
     /// so many the table has, in use or not
     records: u64,
     todo: Vec<Run>,
@@ -488,7 +497,7 @@ impl Table {
         let bits = disk.bitmap(&runs, records, size, cluster);
         let todo = pieces(&runs, valid, size, bits.as_deref());
         drop(disk);
-        Ok(Table { volume, size, records, todo })
+        Ok(Table { volume, size, cluster, records, todo })
     }
 }
 
@@ -498,7 +507,8 @@ pub fn scan(letter: char, p: &Progress) -> Result<Tree, String> {
 
 fn whole(letter: char, t: &Table, p: &Progress) -> Result<Tree, String> {
     let slow = spins(&t.volume).then(|| Mutex::new(()));
-    let found = read(&t.volume, &t.todo, t.size, slow.as_ref(), p)?;
+    let mut found = read(&t.volume, &t.todo, t.size, slow.as_ref(), p)?;
+    look_outside(&t.volume, &mut found, t.cluster, p)?;
     join(found, t.records as usize, format!("{letter}:\\"))
 }
 
@@ -599,6 +609,38 @@ fn join(mut pieces: Vec<Piece>, records: usize, path: String) -> Result<Tree, St
     }
     tree::join_names(&mut all, root, names);
     Ok(Tree::build(all, root, path.into()))
+}
+
+/// Reads the kinds of reparse points that had no room in their records, as with links that lead to a long path. What cannot be
+/// read stays a link: so nothing counts twice, and no file passes for a copy of itself.
+fn look_outside(volume: &File, pieces: &mut [Piece], cluster: u64, p: &Progress) -> Result<(), String> {
+    const LEN: usize = 64 << 10;
+    let mut todo: Vec<(u64, u32)> = pieces
+        .iter_mut()
+        .flat_map(|p| std::mem::take(&mut p.outside))
+        .filter_map(|(record, at)| Some((in_bytes(at, cluster)?, record)))
+        .collect();
+    let Some(last) = pieces.last_mut().filter(|_| !todo.is_empty()) else { return Ok(()) };
+    todo.sort_unstable();
+    let disk = Reader::new(volume).map_err(|e| e.to_string())?;
+    let mut buf = Buffer::new(LEN);
+    // many lie side by side
+    let (mut start, mut have) = (0, 0);
+    for (at, record) in todo {
+        if p.stop.load(Relaxed) {
+            return Err(t("Abgebrochen.", "Stopped.").into());
+        }
+        if at < start || at + 4 > start + have {
+            start = at / 4096 * 4096;
+            // at the very end of the volume there is not as much
+            let read = [LEN, 4096].into_iter().find(|&len| disk.read(buf.get(len), len, start).is_ok());
+            have = read.unwrap_or(0) as u64;
+        }
+        if at + 4 <= start + have {
+            last.more.push((record, More::Tag(u32_at(buf.get(LEN), (at - start) as usize))));
+        }
+    }
+    Ok(())
 }
 
 /// Adds to a file what stands in a further record. True when that made a new node: a further name of the file.
@@ -951,14 +993,18 @@ mod tests {
         );
     }
 
-    /// Reads these records as the table of a drive.
-    fn tree_of(records: &[Vec<u8>]) -> Result<Tree, String> {
+    /// Reads these records as the table of a drive, `disk` with what lies outside of them.
+    fn tree_of(records: &[Vec<u8>], disk: Option<&File>) -> Result<Tree, String> {
         let pieces = records.chunks(3).enumerate().map(|(at, some)| {
             let mut piece = Piece::default();
             some.iter().enumerate().for_each(|(i, r)| piece.record(&mut r.clone(), (at * 3 + i) as u64));
             piece
         });
-        join(pieces.collect(), records.len(), "C:\\".into())
+        let mut pieces: Vec<Piece> = pieces.collect();
+        if let Some(disk) = disk {
+            look_outside(disk, &mut pieces, 4096, &Progress::default()).unwrap();
+        }
+        join(pieces, records.len(), "C:\\".into())
     }
 
     /// The first attribute of every record, as far as it counts here.
@@ -974,15 +1020,28 @@ mod tests {
         const REPARSE: u32 = 0x400;
         const CLOUD_TAG: u32 = 0x9000_601A;
         const LINK_TAG: u32 = 0xA000_0003;
-        let mut outside = vec![0; 56];
-        (outside[0], outside[24]) = (1, 64);
-        outside.extend([0x11, 1, 3, 0]);
+        let dir = tempfile::tempdir().unwrap();
+        // cluster 3 with that of a cloud, 30 with that of a link in the last one there is, and none behind it
+        let mut disk = vec![0; 31 << 12];
+        disk[3 << 12..][..4].copy_from_slice(&CLOUD_TAG.to_le_bytes());
+        disk[30 << 12..][..4].copy_from_slice(&LINK_TAG.to_le_bytes());
+        std::fs::write(dir.path().join("disk"), &disk).unwrap();
+        let disk = File::open(dir.path().join("disk")).unwrap();
+        let outside = |cluster: u8| {
+            let mut a = vec![0; 56];
+            (a[0], a[24]) = (1, 64);
+            a.extend([0x11, 1, cluster, 0]);
+            a
+        };
         let here = |name: &str, attributes| standard(Rec::new(1, 0), attributes).name(5, name, 0);
         let tag = |tag: u32| tag.to_le_bytes();
         let mut t = table()[..6].to_vec();
         for (r, want) in [
             (here("resident", REPARSE).resident(0xC0, &tag(CLOUD_TAG)), CLOUD),
-            (here("outside of the record", REPARSE).attr(0xC0, &outside), CLOUD),
+            (here("outside of the record", REPARSE).attr(0xC0, &outside(3)), CLOUD),
+            (here("a link to a long path", REPARSE).attr(0xC0, &outside(30)), JUNCTION),
+            (here("nobody can read it", REPARSE).attr(0xC0, &outside(100)), JUNCTION),
+            (here("a file has content", REPARSE).data("", 9, 0, None, &[]).attr(0xC0, &outside(100)), CLOUD),
             (here("junction", REPARSE).resident(0xC0, &tag(LINK_TAG)), JUNCTION),
             (here("only the attribute says it", 0x40_0000), CLOUD),
             (here("a storage program", REPARSE).resident(0xC0, &tag(0xC000_0004)), CLOUD),
@@ -992,19 +1051,20 @@ mod tests {
             (here("nobody knows", REPARSE), JUNCTION),
         ] {
             t.push(r.done());
-            let tree = tree_of(&t).unwrap();
+            let tree = tree_of(&t, Some(&disk)).unwrap();
             let last = *tree.kids(tree.root).iter().max().unwrap();
             assert_eq!(tree.node(last).flags & (CLOUD | JUNCTION), want, "{}", tree.name(last));
         }
         // in a further record, before and after the one it belongs to, with a second name there and here
         for (further, want) in [
             (Rec::new(1, 7).resident(0xC0, &tag(CLOUD_TAG)), CLOUD),
-            (Rec::new(1, 7).attr(0xC0, &outside), CLOUD),
+            (Rec::new(1, 7).attr(0xC0, &outside(3)), CLOUD),
+            (Rec::new(1, 7).attr(0xC0, &outside(30)), JUNCTION),
             (Rec::new(1, 7).resident(0xC0, &tag(LINK_TAG)), JUNCTION),
         ] {
             let further = further.name(5, "drei", 0).done();
             let base = here("eins", REPARSE).name(5, "zwei", 0).done();
-            let tree = tree_of(&[&table()[..6], &[further, base]].concat()).unwrap();
+            let tree = tree_of(&[&table()[..6], &[further, base]].concat(), Some(&disk)).unwrap();
             let marks: Vec<u8> =
                 tree.kids(tree.root).iter().map(|&i| tree.node(i).flags & (CLOUD | JUNCTION)).collect();
             assert_eq!(marks, [want; 3]);
@@ -1045,7 +1105,7 @@ mod tests {
             vec![huge(huge(Rec::new(1, 0).name(5, "x", 0), ""), "b").done(), huge(Rec::new(1, 13), "c").done()],
         ]
         .concat();
-        let tree = tree_of(&t).unwrap();
+        let tree = tree_of(&t, None).unwrap();
         assert_eq!(tree.node(tree.root).alloc, u64::MAX);
     }
 
@@ -1079,6 +1139,8 @@ mod tests {
         .concat();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("table");
+        std::fs::write(dir.path().join("outside"), vec![0xA0; 64 << 10]).unwrap();
+        let outside = File::open(dir.path().join("outside")).unwrap();
         let (mut trees, mut tables) = (0, 0);
         for round in 0..3000 {
             let mut t = base.clone();
@@ -1092,7 +1154,7 @@ mod tests {
                     _ => t[r][at / 4 * 4..][..4].copy_from_slice(&(NUMBERS[dice(NUMBERS.len())] as u32).to_le_bytes()),
                 }
             }
-            if let Ok(tree) = tree_of(&t) {
+            if let Ok(tree) = tree_of(&t, Some(&outside)) {
                 trees += 1;
                 let all: Vec<u32> = tree.below(tree.root).collect();
                 assert!(all.len() <= tree.len());
