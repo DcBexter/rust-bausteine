@@ -3,8 +3,8 @@
 use crate::keyboard::{self, Kind};
 use crate::{CARD_CORNER, DIALOG_CORNER, Pal, pal, sizes, step, theme};
 use egui::{
-    Atom, Button, Color32, Frame, Label, Layout, Margin, Modal, ModalResponse, Response, RichText, Stroke, Style,
-    TextEdit, TextWrapMode, Ui, Widget, vec2,
+    Atom, Button, Color32, Frame, Label, Layout, Margin, Modal, ModalResponse, Response, RichText, Stroke, StrokeKind,
+    Style, TextEdit, TextWrapMode, Ui, Widget, vec2,
 };
 
 /// Adds a widget with the style of [`crate::set_up`], changed by `change`, instead of that of the `Ui`.
@@ -25,9 +25,28 @@ pub(crate) fn hovered(fill: Color32, pal: &Pal) -> Color32 {
     fill.lerp_to_gamma(pal.on_accent, 0.12)
 }
 
+/// As [`own`], for a button of this colour. Its ring stands out from what is around the button but hardly from the button,
+/// so there is a second one in it when the keyboard is there.
+fn own_filled(ui: &mut Ui, fill: Color32, change: impl FnOnce(&mut Style), widget: impl Widget) -> Response {
+    let pal = pal(ui);
+    let all = |style: &mut Style| {
+        filled(style, pal, fill);
+        change(style);
+    };
+    let response = own(ui, all, widget);
+    if response.has_focus() {
+        let inside = response.rect.shrink(RING);
+        ui.painter().rect_stroke(inside, 5.0 - RING, Stroke::new(1.5, pal.on_accent), StrokeKind::Inside);
+    }
+    response
+}
+
+/// So wide is the ring around a coloured button.
+const RING: f32 = 2.0;
+
 fn filled(style: &mut Style, pal: &Pal, fill: Color32) {
     let widgets = &mut style.visuals.widgets;
-    let ring = Stroke::new(2.0, pal.text);
+    let ring = Stroke::new(RING, pal.text);
     for (widget, fill, stroke) in [
         (&mut widgets.inactive, fill, Stroke::NONE),
         (&mut widgets.hovered, hovered(fill, pal), Stroke::NONE),
@@ -61,8 +80,8 @@ fn text_button(ui: &Ui, text: &str) -> Button<'static> {
 }
 
 fn filled_button(ui: &mut Ui, kind: Kind, text: &str, fill: Color32) -> Response {
-    let (pal, button) = (pal(ui), text_button(ui, text));
-    keyboard::block(ui, kind, |ui| own(ui, |style| filled(style, pal, fill), button))
+    let button = text_button(ui, text);
+    keyboard::block(ui, kind, |ui| own_filled(ui, fill, |_| {}, button))
 }
 
 /// Every other button.
@@ -87,11 +106,10 @@ pub fn icon_button(ui: &mut Ui, sign: &str, name: &str) -> Response {
 pub fn bar_button(ui: &mut Ui, text: &str) -> Response {
     let (pal, height) = (pal(ui), ui.spacing().interact_size.y);
     let change = |style: &mut Style| {
-        filled(style, pal, pal.accent);
         style.spacing.button_padding = vec2(step::S, 0.0);
         style.spacing.interact_size.y = height;
     };
-    own(ui, change, Button::new(text).wrap_mode(TextWrapMode::Extend))
+    own_filled(ui, pal.accent, change, Button::new(text).wrap_mode(TextWrapMode::Extend))
 }
 
 /// A menu bar whose menus and entries have room beside their text, and whose checkboxes can be seen. In egui's own
@@ -321,6 +339,35 @@ mod tests {
                 let field = field(ui, "Name", &mut text).rect.height();
                 assert_eq!((field, button(ui, "OK").rect.height()), (density.sizes().height, density.sizes().height));
             });
+        }
+    }
+
+    /// WCAG 1.4.11 and 2.4.11: 3 for the ring around what the keyboard has reached, beside the colour of the button as well.
+    #[test]
+    fn the_focus_can_be_seen_on_coloured_buttons() {
+        use crate::tests::contrast;
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            let pal = crate::pal_of(theme);
+            for (block, fill) in [
+                (main_button as fn(&mut Ui, &str) -> Response, pal.accent),
+                (danger_button, pal.danger),
+                (bar_button, pal.accent),
+            ] {
+                let mut rig = rig(Density::Normal, |ui| _ = block(ui, "Go"));
+                rig.ctx.set_theme(theme);
+                rig.get_by_label("Go").focus();
+                rig.run_steps(3);
+                let place = rig.get_by_label("Go").rect().expand(0.5);
+                let ring = |shape: &egui::epaint::ClippedShape| match &shape.shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 && place.contains_rect(r.rect) => Some(r.stroke.color),
+                    _ => None,
+                };
+                let rings: Vec<Color32> = rig.output().shapes.iter().filter_map(ring).collect();
+                for beside in [hovered(fill, pal), pal.card] {
+                    let best = rings.iter().map(|&ring| contrast(ring, beside)).fold(0.0, f32::max);
+                    assert!(best >= 3.0, "{theme:?} {fill:?} {beside:?}: {best:.2}");
+                }
+            }
         }
     }
 
