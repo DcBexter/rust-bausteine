@@ -351,13 +351,18 @@ pub fn install_with(program: &Program, version: &str, progress: &Progress) -> Re
         swapped.extend(files.into_iter().map(|file| file.0));
     } else {
         progress.no_way_back()?;
-        install_package(program, kind, &data).map_err(|error| not_replaced(program, &exe, &error))?;
+        install_package(program, kind, &data).map_err(|error| no_package(program, &exe, &error))?;
     }
     start_or_restore(program, &exe, &swapped, 15, Duration::from_secs(1))?;
     if program.terminal {
         clean_up_beside(program, &exe);
     }
     Ok(())
+}
+
+/// The same for a package. Without the password nothing has happened, and whoever gave none knows why.
+fn no_package(program: &Program, exe: &Path, error: &io::Error) -> String {
+    if error.kind() == NO_PASSWORD { String::new() } else { not_replaced(program, exe, error) }
 }
 
 fn not_replaced(program: &Program, exe: &Path, error: &io::Error) -> String {
@@ -636,12 +641,21 @@ fn install_package(program: &Program, kind: Kind, data: &[u8]) -> io::Result<()>
     if program.terminal {
         command_line.stdin(Stdio::inherit()).stdout(Stdio::inherit());
     }
-    let out = command_line.output()?;
-    if out.status.success() {
-        return Ok(());
+    package_installed(&command_line.output()?, command[0])
+}
+
+/// The person has closed the question for the password.
+const NO_PASSWORD: io::ErrorKind = io::ErrorKind::Interrupted;
+
+fn package_installed(out: &std::process::Output, command: &str) -> io::Result<()> {
+    const DISMISSED: i32 = 126;
+    match out.status.code() {
+        Some(0) => return Ok(()),
+        Some(DISMISSED) => return Err(NO_PASSWORD.into()),
+        _ => (),
     }
     let text = String::from_utf8_lossy(&out.stderr);
-    Err(io::Error::other(text.trim().lines().last().unwrap_or(command[0]).to_string()))
+    Err(io::Error::other(text.trim().lines().last().unwrap_or(command).to_string()))
 }
 
 #[cfg(unix)]
@@ -1494,6 +1508,20 @@ mod tests {
         }
         if cfg!(windows) {
             assert_eq!(program_in(NEW, "bin/my-tool").unwrap(), NEW);
+        }
+    }
+
+    /// `pkexec` ends with 126 when the person closes the question for the password, and with 127 when it was wrong.
+    #[cfg(unix)]
+    #[test]
+    fn who_gives_no_password_has_cancelled() {
+        let end = |command: &str| Command::new("sh").args(["-c", command]).output().unwrap();
+        assert!(package_installed(&end("exit 0"), "apt-get").is_ok());
+        let dismissed = package_installed(&end("echo Request dismissed >&2; exit 126"), "apt-get").unwrap_err();
+        assert_eq!(no_package(&PROGRAM, Path::new("/usr/bin/my-tool"), &dismissed), "");
+        for (code, text) in [(127, "Not authorized"), (100, "E: broken")] {
+            let error = package_installed(&end(&format!("echo '{text}' >&2; exit {code}")), "apt-get").unwrap_err();
+            assert!(no_package(&PROGRAM, Path::new("/usr/bin/my-tool"), &error).contains(text), "{code}");
         }
     }
 
