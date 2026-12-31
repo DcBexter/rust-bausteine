@@ -10,7 +10,7 @@
   "automergeStrategy": "squash",
   "platformAutomerge": false,
   "vulnerabilityAlerts": { "enabled": true, "automerge": true, "schedule": ["at any time"], "semanticCommitType": "fix" },
-  "lockFileMaintenance": { "enabled": true, "automerge": true },
+  "lockFileMaintenance": { "enabled": true, "automerge": false },
   "packageRules": [
     {
       "description": "Der PR-Titel bestimmt die nächste Version: Fremde Bibliotheken allein geben keine, außer sie schließen eine Sicherheitslücke (vulnerabilityAlerts)",
@@ -19,9 +19,10 @@
       "semanticCommitScope": null
     },
     {
-      "description": "Kleine Updates gesammelt in einem PR, spart CI-Minuten",
+      "description": "Kleine Updates gesammelt in einem PR, spart CI-Minuten. Erst nach drei Tagen, bis dahin fällt eine fehlerhafte Fassung meist auf. lockFileMaintenance kennt keine Wartezeit, die mergt deshalb ein Mensch. Sicherheitsupdates warten nicht (Vorgabe von vulnerabilityAlerts)",
       "matchUpdateTypes": ["minor", "patch", "digest", "pinDigest"],
       "groupName": "kleine Updates",
+      "minimumReleaseAge": "3 days",
       "automerge": true
     },
     {
